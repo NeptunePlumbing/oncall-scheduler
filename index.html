@@ -667,7 +667,8 @@ function consumeWeekdayDayOff(q){
   q.unshift(offId);
   // Record makeup pending
   if(!S.rotationState.wdMakeupPending)S.rotationState.wdMakeupPending=[];
-  S.rotationState.wdMakeupPending.push({techId:offId,anchorId:anchorId});
+  if(!S.rotationState.wdMakeupPending.some(p=>p.techId===offId))
+    S.rotationState.wdMakeupPending.push({techId:offId,anchorId:anchorId});
   return{offId,coverId};
 }
 function pickWeekday(y,m,d,ds){
@@ -776,6 +777,20 @@ function pickWeekdayExcluding(y,m,d,ds,excludeIds){
   const front=getTech(frontId);
   const actuallyOff=isUnavail(front,y,m,d,ds);
   const adjacencyExcluded=excludeIds.includes(frontId);
+
+  // Makeup tech is off again today: a substitute covers and the makeup moves
+  // to the next weekday. (Previously this created a second makeup entry,
+  // which gave the tech an extra on-call day later.)
+  const pend=S.rotationState.wdMakeupPending||[];
+  if(actuallyOff&&pend.length&&pend[0].techId===frontId){
+    let subIdx=-1;
+    for(let i=1;i<q.length;i++){if(!isUnavail(getTech(q[i]),y,m,d,ds)&&!excludeIds.includes(q[i])){subIdx=i;break;}}
+    if(subIdx!==-1){
+      const subId=q.splice(subIdx,1)[0];q.push(subId);
+      note('makeupDelayed',{off:frontId,tech:subId,reason:offReason(frontId,y,m,d,ds)});
+      return{tech:subId,off:null};
+    }
+  }
 
   if(!actuallyOff&&!adjacencyExcluded){
     // Normal case — front tech is available and not excluded
@@ -923,9 +938,11 @@ function pickWeekendPair(y,m,d,ds){
       }
     }
     if(jetsIdx>=0){
-      const jetsId=q.splice(jetsIdx,1)[0]; // 1. remove jets tech
-      q.splice(jetsIdx,0,cand2);            // 2. insert old cand2 at jets position
-      q.splice(q.length-1,1);               // 3. remove old cand2 from back (no duplicate)
+      // The bumped tech keeps their turn: they go to the FRONT of the
+      // weekend queue and work the next weekend. The jetter goes to the back.
+      const jetsId=q.splice(jetsIdx,1)[0]; // 1. remove jets tech from mid-queue
+      q.splice(q.length-1,1);               // 2. remove old cand2 from back (consume() put them there)
+      q.unshift(cand2);                      // 3. old cand2 is first in line for next weekend
       q.push(jetsId);                        // 4. jets tech goes to back (used their turn)
       note('jets',{skipped:cand2,tech:jetsId});
       cand2=jetsId;
@@ -1197,15 +1214,16 @@ function renderMgrSection(hasSched){
 }
 function escH(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function offPhrase(r){return r==='birthday'?'was off for their birthday':r==='requested'?'had requested the day off':'was unavailable';}
+function nName(id){const t=getTech(id);return t?t.name:'a former team member';}
 function noteText(n,y,m,d){
-  const N=id=>escH(tName(id)),wd=dow(y,m,d);
+  const N=id=>escH(nName(id)),wd=dow(y,m,d);
   switch(n.kind){
     case'weekdayOff':return`${N(n.off)} was up next but ${offPhrase(n.reason)}. ${N(n.tech)} covered, and ${N(n.off)} takes the next available weekday as a makeup day.`;
     case'makeup':return`${N(n.tech)} is working a makeup day for an earlier day off, then returns to their normal spot in the rotation.`;
     case'makeupDelayed':return`${N(n.off)} was due a makeup day but ${offPhrase(n.reason)}. ${N(n.tech)} covered, and the makeup day moves to the next weekday.`;
     case'adjacent':return`${N(n.skipped)} was up next but is on call the ${wd===5?'weekend that follows':'weekend just before'}, so ${N(n.tech)} took this day to avoid back-to-back on-call. ${N(n.skipped)} keeps their place in line.`;
     case'weekendOff':return`${N(n.off)} was up for this weekend but ${offPhrase(n.reason)} that weekend, so they skip this weekend and return next weekend. ${N(n.tech)} covers Saturday and Sunday.`;
-    case'jets':return`Neither technician up for this weekend can jet, so ${N(n.tech)} was moved up to make sure the weekend crew has a jetter. ${N(n.skipped)} takes ${N(n.tech)}'s spot in line.`;
+    case'jets':return`Neither technician up for this weekend can jet, so ${N(n.tech)} was moved up to make sure the weekend crew has a jetter. ${N(n.skipped)} keeps their turn and is first in line for the next weekend.`;
     case'traineeOff':return`${N(n.off)} was the next trainee up but ${offPhrase(n.reason)} during that Friday through Sunday block, so ${N(n.tech)} covers the whole block.`;
     case'holiday':{
       const why=n.reason==='lastYear'?`worked ${escH(n.hol)} last year`:n.reason==='neighbor'?`is already working ${escH(n.other)}`:n.reason==='sameMonth'?'already has a holiday this month':'was not eligible under the holiday fairness rule';
@@ -1214,7 +1232,7 @@ function noteText(n,y,m,d){
   return'';
 }
 function legacyNotes(b,y,m,d,ds){
-  const N=id=>escH(tName(id)),out=[];
+  const N=id=>escH(nName(id)),out=[];
   const hol=holsInMonth(y,m).find(h=>h.day===d);
   const holTxt=(a,b2)=>`${N(a)} was in line for ${hol?escH(hol.name):'this holiday'} but was not eligible under the holiday fairness rule, so ${N(b2)} was assigned instead.`;
   if(b.type==='weekday'){
@@ -1241,7 +1259,7 @@ function getDayNotes(ds){
   const ov=S.overrides[ds];
   if(ov){
     const labels={tech:'on-call technician',primary:'Primary',backup:'Backup',trainee:'Trainee'};
-    Object.keys(labels).forEach(k=>{if(ov[k]&&ov[k]!==b[k])out.push({text:`Manually changed: ${escH(tName(ov[k]))} replaced ${escH(tName(b[k]))} as ${labels[k]}.${ov.reason?' Reason: '+escH(ov.reason):''}`,override:true});});
+    Object.keys(labels).forEach(k=>{if(ov[k]&&ov[k]!==b[k])out.push({text:`Manually changed: ${escH(nName(ov[k]))} replaced ${escH(nName(b[k]))} as ${labels[k]}.${ov.reason?' Reason: '+escH(ov.reason):''}`,override:true});});
   }
   return out;
 }
@@ -1362,7 +1380,14 @@ function renderGeneratePanel(){
 }
 function viewMonth(mk){const[y,m]=mk.split('-').map(Number);curY=y;curM=m;showPanel('schedule');}
 function deleteMonth(mk){
-  if(!confirm(`Delete schedule for ${mk}?`))return;
+  const snap=S.snaps&&S.snaps[mk];
+  if(mk===latestMonth()&&snap){
+    if(!confirm(`Delete schedule for ${mk}? Earlier months will not change.`))return;
+    restoreSnap(snap);delete S.snaps[mk];delete S.schedules[mk];
+    Object.keys(S.overrides).forEach(ds=>{if(ds.startsWith(mk))delete S.overrides[ds];});
+    save();renderGeneratePanel();renderCalendar();return;
+  }
+  if(!confirm(`Delete schedule for ${mk}?\n\n`+REBUILD_WARNING))return;
   delete S.schedules[mk];
   Object.keys(S.overrides).forEach(ds=>{if(ds.startsWith(mk))delete S.overrides[ds];});
   const[y,m]=mk.split('-').map(Number),days=daysInMonth(y,m),mondaysInMonth=new Set();
@@ -1374,16 +1399,42 @@ function deleteMonth(mk){
   });
   replayRotation();save();renderGeneratePanel();renderCalendar();
 }
+// ── Month snapshots: the rotation state saved just before a month is generated.
+// Lets the most recent month be redone or deleted without rebuilding older months.
+function takeSnap(){return JSON.parse(JSON.stringify({rotationState:S.rotationState,holidayHistory:S.holidayHistory,mgrSchedule:S.mgrSchedule,carry:S.carry||{}}));}
+function restoreSnap(sn){const c=JSON.parse(JSON.stringify(sn));S.rotationState=c.rotationState;S.holidayHistory=c.holidayHistory;S.mgrSchedule=c.mgrSchedule;S.carry=c.carry;syncQueues();}
+function latestMonth(){const k=Object.keys(S.schedules).sort();return k[k.length-1]||null;}
+const REBUILD_WARNING='WARNING: This rebuilds EVERY generated month from the start of the rotation. Who is on call can change in months already shared with the techs. Manual overrides are kept.\n\nFor a single change, cancel and use an override on the calendar instead.\n\nContinue?';
 function replayRotation(){
   S.rotationState={wdQueue:[],weQueue:[],trQueue:[],mgQueue:[],wdCycleCount:0,wdMakeupPending:[]};S.holidayHistory={};S.mgrSchedule={};S.carry={};
-  syncQueues();Object.keys(S.schedules).sort().forEach(mk=>{const[y,m]=mk.split('-').map(Number);generateMonth(y,m);});
+  S.snaps={};syncQueues();Object.keys(S.schedules).sort().forEach(mk=>{const[y,m]=mk.split('-').map(Number);S.snaps[mk]=takeSnap();generateMonth(y,m);});
 }
 function generateNextMonth(){
   const inp=document.getElementById('genMonthInput').value;if(!inp){showAlert('genAlert','Please select a month.','warn');return;}
   const[y,m]=inp.split('-').map(Number),mkey=mkKey(y,m);
-  if(S.schedules[mkey]){if(!confirm('Regenerate this month? Overrides are preserved.'))return;}
+  if(!S.snaps)S.snaps={};
+  const exists=!!S.schedules[mkey];
+  if(exists){
+    if(mkey===latestMonth()&&S.snaps[mkey]){
+      if(!confirm('Regenerate this month? Earlier months will not change. Overrides are preserved.'))return;
+    }else{
+      if(!confirm('Regenerate this month?\n\n'+REBUILD_WARNING))return;
+    }
+  }
   try{
-    const ok=generateMonth(y,m);if(!ok)return;
+    let ok;
+    if(exists&&mkey===latestMonth()&&S.snaps[mkey]){
+      // Restore the state from before this month and drop its old schedule, so
+      // weekend fairness counts don't include the version being replaced.
+      const before=takeSnap(),oldSched=S.schedules[mkey];
+      restoreSnap(S.snaps[mkey]);delete S.schedules[mkey];
+      ok=generateMonth(y,m);if(!ok){S.schedules[mkey]=oldSched;restoreSnap(before);return;}
+    }else if(exists){
+      replayRotation();ok=true;
+    }else{
+      S.snaps[mkey]=takeSnap();
+      ok=generateMonth(y,m);if(!ok){delete S.snaps[mkey];return;}
+    }
     save();renderGeneratePanel();curY=y;curM=m;showPanel('schedule');
     showAlert('schedAlert',`Schedule generated for ${new Date(y,m-1,1).toLocaleString('default',{month:'long',year:'numeric'})}.`,'success');
   }catch(err){
