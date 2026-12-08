@@ -61,6 +61,15 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
 .cal-entry.trainee{background:#EEEDFE;color:#534AB7}
 .cal-entry.is-override{outline:1.5px solid #E24B4A;outline-offset:-1px}
 .cal-entry.dayoff{background:#F1EFE8;color:#888780;font-style:italic;font-size:9px}
+.cal-cell{position:relative}
+.cal-note-flag{position:absolute;top:4px;right:5px;width:14px;height:14px;border-radius:50%;background:#185FA5;color:#fff;font-size:9px;font-weight:600;line-height:14px;text-align:center;font-style:normal}
+.notes-section{margin-top:14px;border-top:0.5px solid rgba(0,0,0,.12);padding-top:14px}
+.notes-intro{font-size:12px;color:#5f5e5a;margin-bottom:10px;line-height:1.5}
+.note-row{display:flex;gap:12px;padding:7px 0;border-bottom:0.5px solid rgba(0,0,0,.08);font-size:12px;line-height:1.5}
+.note-row:last-child{border-bottom:none}
+.note-date{flex:0 0 175px;font-weight:500;color:#1a1a1a}
+.note-text div+div{margin-top:3px}
+.note-override{color:#A32D2D}
 .mgr-section{margin-top:14px;border-top:0.5px solid rgba(0,0,0,.12);padding-top:14px}
 .mgr-section-title{font-size:11px;font-weight:500;color:#5f5e5a;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px}
 .mgr-week-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
@@ -174,6 +183,11 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
         <div class="mgr-section" id="mgrSection" style="display:none;">
           <div class="mgr-section-title">On-Call Manager — Weekly Rotation</div>
           <div class="mgr-week-grid" id="mgrWeekGrid"></div>
+        </div>
+        <div class="notes-section" id="notesSection" style="display:none;">
+          <div class="mgr-section-title">Schedule Notes: Why This Month Differs From the Normal Rotation</div>
+          <div class="notes-intro" id="notesIntro"></div>
+          <div id="notesList"></div>
         </div>
       </div>
     </div>
@@ -558,6 +572,11 @@ let S={
 let curY=new Date().getFullYear(),curM=new Date().getMonth()+1;
 let editingTechId=null,overrideDateStr=null,mgrOverrideMondayKey=null;
 
+// ── Schedule notes: record why a day departs from the normal rotation ──
+let _notes=null;
+function note(kind,data){if(_notes)_notes.push(Object.assign({kind},data||{}));}
+function offReason(id,y,m,d,ds){const t=getTech(id);if(!t)return'unavailable';if(isBirthday(t,y,m,d))return'birthday';if(hasDayOff(id,ds))return'requested';return'unavailable';}
+
 function uid(){return Math.random().toString(36).substr(2,9);}
 function p2(n){return String(n).padStart(2,'0');}
 function dstr(y,m,d){return `${y}-${p2(m)}-${p2(d)}`;}
@@ -661,6 +680,7 @@ function pickWeekday(y,m,d,ds){
     q.shift();
 
     if(isMakeup){
+      note('makeup',{tech:frontId});
       // This is a makeup day — restore tech to original position after consuming
       const makeup=S.rotationState.wdMakeupPending.shift();
       const anchorId=makeup.anchorId;
@@ -704,6 +724,7 @@ function pickWeekday(y,m,d,ds){
       return{tech:consume(q),off:null};
     }
     const subId=q.splice(subIdx,1)[0];
+    note('makeupDelayed',{off:makeup.techId,tech:subId,reason:offReason(makeup.techId,y,m,d,ds)});
     q.push(subId); // sub goes to back
     // Re-insert makeup tech at front for next day
     q.unshift(makeup.techId);
@@ -713,6 +734,7 @@ function pickWeekday(y,m,d,ds){
 
   // Normal day-off — use weekday-specific handler for makeup logic
   const{offId,coverId}=consumeWeekdayDayOff(q);
+  note('weekdayOff',{off:offId,tech:coverId,reason:offReason(offId,y,m,d,ds)});
   return{tech:coverId,off:offId};
 }
 
@@ -759,6 +781,7 @@ function pickWeekdayExcluding(y,m,d,ds,excludeIds){
                    S.rotationState.wdMakeupPending[0].techId===frontId;
     q.shift();
     if(isMakeup){
+      note('makeup',{tech:frontId});
       const makeup=S.rotationState.wdMakeupPending.shift();
       const anchorId=makeup.anchorId;
       if(anchorId&&anchorId!==frontId){
@@ -776,6 +799,7 @@ function pickWeekdayExcluding(y,m,d,ds,excludeIds){
     // Tech is genuinely off — use makeup day-off handler so they jump to front
     if(q.length<2)return{tech:consume(q),off:null};
     const{offId,coverId}=consumeWeekdayDayOff(q);
+    note('weekdayOff',{off:offId,tech:coverId,reason:offReason(offId,y,m,d,ds)});
     return{tech:coverId,off:offId};
   }
 
@@ -797,6 +821,7 @@ function pickWeekdayExcluding(y,m,d,ds,excludeIds){
     }
     // Pull substitute out of queue, move to back after their normal position
     const subId=q.splice(subIdx,1)[0];
+    note('adjacent',{skipped:frontId,tech:subId});
     // Push substitute to back (they used their turn)
     q.push(subId);
     // Front tech (adjacency excluded) stays at position 0 — served next weekday
@@ -806,6 +831,7 @@ function pickWeekdayExcluding(y,m,d,ds,excludeIds){
   // Both actually off AND adjacency excluded — treat as day off with makeup
   if(q.length<2)return{tech:consume(q),off:null};
   const{offId,coverId}=consumeWeekdayDayOff(q);
+  note('weekdayOff',{off:offId,tech:coverId,reason:offReason(offId,y,m,d,ds)});
   return{tech:coverId,off:offId};
 }
 // Returns historical Primary and Backup counts for a tech across all generated months.
@@ -857,13 +883,13 @@ function pickWeekendPair(y,m,d,ds){
   // ── Pick cand1 (first tech) ───────────────────────────────────
   let cand1,offPrimary=null;
   if(!isUnavail(getTech(q[0]),y,m,d,ds)){cand1=consume(q);}
-  else if(q.length>=2){const r=consumeWithDayOff(q);cand1=r.coverId;offPrimary=r.offId;}
+  else if(q.length>=2){const r=consumeWithDayOff(q);cand1=r.coverId;offPrimary=r.offId;note('weekendOff',{off:r.offId,tech:r.coverId,reason:offReason(r.offId,y,m,d,ds)});}
   else cand1=consume(q);
 
   // ── Pick cand2 (second tech) ──────────────────────────────────
   let cand2,offBackup=null;
   if(q.length&&!isUnavail(getTech(q[0]),y,m,d,ds)&&q[0]!==cand1){cand2=consume(q);}
-  else if(q.length>=2){const r=consumeWithDayOff(q);cand2=r.coverId;offBackup=r.offId;}
+  else if(q.length>=2){const r=consumeWithDayOff(q);cand2=r.coverId;offBackup=r.offId;note('weekendOff',{off:r.offId,tech:r.coverId,reason:offReason(r.offId,y,m,d,ds)});}
   else if(q.length)cand2=consume(q);else cand2=cand1;
 
   // ── Jets guarantee: ensure at least one of the pair can jet ───
@@ -896,6 +922,7 @@ function pickWeekendPair(y,m,d,ds){
       q.splice(jetsIdx,0,cand2);            // 2. insert old cand2 at jets position
       q.splice(q.length-1,1);               // 3. remove old cand2 from back (no duplicate)
       q.push(jetsId);                        // 4. jets tech goes to back (used their turn)
+      note('jets',{skipped:cand2,tech:jetsId});
       cand2=jetsId;
     }
     // If no jets tech anywhere, proceed with both non-jets (edge case)
@@ -909,7 +936,7 @@ function pickTrainee(y,m,d,ds){
   const q=S.rotationState.trQueue;if(!q.length)return{trainee:null,offTrainee:null};
   if(!isUnavail(getTech(q[0]),y,m,d,ds))return{trainee:consume(q),offTrainee:null};
   if(q.length<2)return{trainee:consume(q),offTrainee:null};
-  const{offId,coverId}=consumeWithDayOff(q);return{trainee:coverId,offTrainee:offId};
+  const{offId,coverId}=consumeWithDayOff(q);note('traineeOff',{off:offId,tech:coverId,reason:offReason(offId,y,m,d,ds)});return{trainee:coverId,offTrainee:offId};
 }
 function pickManager(){const q=S.rotationState.mgQueue;if(!q.length)return null;return consume(q);}
 function resolveHolidayTech(scheduledId,holKey,year,holsThisMonth,allIds){
@@ -927,6 +954,20 @@ function resolveHolidayTech(scheduledId,holKey,year,holsThisMonth,allIds){
   if(!violates(scheduledId))return scheduledId;
   for(const altId of allIds){if(altId!==scheduledId&&!violates(altId))return altId;}
   return scheduledId;
+}
+function holidayReason(id,holKey,year,holsThisMonth){
+  const hi=HOLIDAYS.findIndex(h=>h.key===holKey);
+  const nb=[HOLIDAYS[hi-1],HOLIDAYS[hi+1]].filter(Boolean);
+  for(const h of nb){if(holsThisMonth.some(x=>x.techId===id&&x.holKey===h.key))return{reason:'neighbor',other:h.name};}
+  if(holsThisMonth.some(x=>x.techId===id))return{reason:'sameMonth'};
+  const hist=(S.holidayHistory[id]||{})[holKey]||[];
+  if(hist.includes(year-1))return{reason:'lastYear'};
+  return{reason:'other'};
+}
+function resolveHolidayNoted(scheduledId,hol,year,holsThisMonth,allIds){
+  const r=resolveHolidayTech(scheduledId,hol.key,year,holsThisMonth,allIds);
+  if(r!==scheduledId)note('holiday',Object.assign({off:scheduledId,tech:r,hol:hol.name},holidayReason(scheduledId,hol.key,year,holsThisMonth)));
+  return r;
 }
 function recordHoliday(techId,holKey,year){
   if(!techId)return;
@@ -966,12 +1007,13 @@ function generateMonth(y,m){
 
     if(wday===6){
       // Saturday — pick weekend pair and trainee block
+      _notes=[];
       const{primary,backup,offPrimary,offBackup}=pickWeekendPair(y,m,d,ds);
       const{trainee,offTrainee}=pickTrainee(y,m,d,ds);
       let aP=primary,aB=backup;
       if(hol){
-        aP=resolveHolidayTech(aP,hol.key,y,holsThisMonth,techIds);
-        aB=resolveHolidayTech(aB,hol.key,y,holsThisMonth,techIds);
+        aP=resolveHolidayNoted(aP,hol,y,holsThisMonth,techIds);
+        aB=resolveHolidayNoted(aB,hol,y,holsThisMonth,techIds);
         if(aP){holsThisMonth.push({techId:aP,holKey:hol.key,day:d});recordHoliday(aP,hol.key,y);}
         if(aB&&aB!==aP){holsThisMonth.push({techId:aB,holKey:hol.key,day:d});recordHoliday(aB,hol.key,y);}
       }
@@ -980,6 +1022,7 @@ function generateMonth(y,m){
         intendedPrimary:primary,intendedBackup:backup,intendedTrainee:trainee,
         offPrimary,offBackup,offTrainee
       };
+      satEntry.notes=_notes;_notes=null;
       sched[ds]={...satEntry};
       weekendCrews[ds]={primary:aP,backup:aB};
 
@@ -1018,10 +1061,11 @@ function generateMonth(y,m){
     const hol=holMap[d]||null;
     const excluded=getAdjacentCrew(d,wday); // empty for Tue/Wed/Thu
 
+    _notes=[];
     const{tech,off}=pickWeekdayExcluding(y,m,d,ds,excluded);
     let assigned=tech;
     if(hol&&assigned){
-      assigned=resolveHolidayTech(assigned,hol.key,y,holsThisMonth,techIds);
+      assigned=resolveHolidayNoted(assigned,hol,y,holsThisMonth,techIds);
       holsThisMonth.push({techId:assigned,holKey:hol.key,day:d});
       recordHoliday(assigned,hol.key,y);
     }
@@ -1038,6 +1082,7 @@ function generateMonth(y,m){
     }else{
       sched[ds]={type:'weekday',tech:assigned,intendedTech:tech,offTech:off};
     }
+    sched[ds].notes=_notes;_notes=null;
     // Track cycle completion for every weekday assignment (all 5 days)
     applyWdCycleOffset();
   }
@@ -1098,11 +1143,16 @@ function renderCalendar(){
         html+=`<div class="cal-entry trainee${ov.trainee?' is-override':''}">T: ${tr?tr.name:'—'}</div>`;
       }
     }
+    if(hasSched&&eff){
+      const dn=getDayNotes(ds);
+      if(dn.length)html+=`<span class="cal-note-flag" title="${dn.map(n=>n.text.replace(/<[^>]*>/g,'')).join('&#10;')}">i</span>`;
+    }
     cell.innerHTML=html;
     if(hasSched&&eff)cell.onclick=()=>openOverrideModal(ds,eff,hol);
     grid.appendChild(cell);
   }
   renderMgrSection(hasSched);
+  renderNotes(hasSched);
 }
 function renderMgrSection(hasSched){
   const managers=S.technicians.filter(t=>t.role==='Manager');
@@ -1129,6 +1179,86 @@ function renderMgrSection(hasSched){
     </div>`;
   }).join('');
 }
+function escH(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function offPhrase(r){return r==='birthday'?'was off for their birthday':r==='requested'?'had requested the day off':'was unavailable';}
+function noteText(n,y,m,d){
+  const N=id=>escH(tName(id)),wd=dow(y,m,d);
+  switch(n.kind){
+    case'weekdayOff':return`${N(n.off)} was up next but ${offPhrase(n.reason)}. ${N(n.tech)} covered, and ${N(n.off)} takes the next available weekday as a makeup day.`;
+    case'makeup':return`${N(n.tech)} is working a makeup day for an earlier day off, then returns to their normal spot in the rotation.`;
+    case'makeupDelayed':return`${N(n.off)} was due a makeup day but ${offPhrase(n.reason)}. ${N(n.tech)} covered, and the makeup day moves to the next weekday.`;
+    case'adjacent':return`${N(n.skipped)} was up next but is on call the ${wd===5?'weekend that follows':'weekend just before'}, so ${N(n.tech)} took this day to avoid back-to-back on-call. ${N(n.skipped)} keeps their place in line.`;
+    case'weekendOff':return`${N(n.off)} was up for this weekend but ${offPhrase(n.reason)} on Saturday, so they skip this weekend and return next weekend. ${N(n.tech)} covers Saturday and Sunday.`;
+    case'jets':return`Neither technician up for this weekend can jet, so ${N(n.tech)} was moved up to make sure the weekend crew has a jetter. ${N(n.skipped)} takes ${N(n.tech)}'s spot in line.`;
+    case'traineeOff':return`${N(n.off)} was the next trainee up but ${offPhrase(n.reason)}, so ${N(n.tech)} covers the Friday through Sunday trainee block.`;
+    case'holiday':{
+      const why=n.reason==='lastYear'?`worked ${escH(n.hol)} last year`:n.reason==='neighbor'?`is already working ${escH(n.other)}`:n.reason==='sameMonth'?'already has a holiday this month':'was not eligible under the holiday fairness rule';
+      return`${N(n.off)} was in line for ${escH(n.hol)} but ${why}, so ${N(n.tech)} was assigned instead.`;}
+  }
+  return'';
+}
+function legacyNotes(b,y,m,d,ds){
+  const N=id=>escH(tName(id)),out=[];
+  const hol=holsInMonth(y,m).find(h=>h.day===d);
+  const holTxt=(a,b2)=>`${N(a)} was in line for ${hol?escH(hol.name):'this holiday'} but was not eligible under the holiday fairness rule, so ${N(b2)} was assigned instead.`;
+  if(b.type==='weekday'){
+    if(b.offTech)out.push(`${N(b.offTech)} was up next but ${offPhrase(offReason(b.offTech,y,m,d,ds))}. ${N(b.intendedTech||b.tech)} covered, and ${N(b.offTech)} takes the next available weekday as a makeup day.`);
+    if(b.intendedTech&&b.tech&&b.intendedTech!==b.tech)out.push(holTxt(b.intendedTech,b.tech));
+  }else{
+    [b.offPrimary,b.offBackup].filter(Boolean).forEach(id=>out.push(`${N(id)} was up for this weekend but ${offPhrase(offReason(id,y,m,d,ds))} on Saturday, so they skip this weekend and return next weekend. The next technician in line covers Saturday and Sunday.`));
+    if(b.offTrainee)out.push(`${N(b.offTrainee)} was the next trainee up but ${offPhrase(offReason(b.offTrainee,y,m,d,ds))}, so ${N(b.trainee)} covers the Friday through Sunday trainee block.`);
+    if(b.intendedPrimary&&b.intendedPrimary!==b.primary)out.push(holTxt(b.intendedPrimary,b.primary));
+    if(b.intendedBackup&&b.intendedBackup!==b.backup)out.push(holTxt(b.intendedBackup,b.backup));
+  }
+  return out;
+}
+// Returns [{text, override}] explaining why a day differs from the normal rotation.
+function getDayNotes(ds){
+  const[y,m,d]=ds.split('-').map(Number);
+  const b=(S.schedules[mkKey(y,m)]||{})[ds];if(!b)return[];
+  const out=[];
+  // Sunday repeats Saturday's crew, so its reasons are listed on Saturday.
+  if(!(b.type==='weekend'&&dow(y,m,d)===0)){
+    const texts=Array.isArray(b.notes)?b.notes.map(n=>noteText(n,y,m,d)):legacyNotes(b,y,m,d,ds);
+    texts.filter(Boolean).forEach(t=>out.push({text:t,override:false}));
+  }
+  const ov=S.overrides[ds];
+  if(ov){
+    const labels={tech:'on-call technician',primary:'Primary',backup:'Backup',trainee:'Trainee'};
+    Object.keys(labels).forEach(k=>{if(ov[k]&&ov[k]!==b[k])out.push({text:`Manually changed: ${escH(tName(ov[k]))} replaced ${escH(tName(b[k]))} as ${labels[k]}.${ov.reason?' Reason: '+escH(ov.reason):''}`,override:true});});
+  }
+  return out;
+}
+function renderNotes(hasSched){
+  const sec=document.getElementById('notesSection');if(!sec)return;
+  if(!hasSched){sec.style.display='none';return;}
+  const mk=mkKey(curY,curM),sched=S.schedules[mk]||{},days=daysInMonth(curY,curM),rows=[];
+  let legacy=false;
+  for(let d=1;d<=days;d++){
+    const ds=dstr(curY,curM,d),b=sched[ds];if(!b)continue;
+    if(!Array.isArray(b.notes)&&!(b.type==='weekend'&&dow(curY,curM,d)===0))legacy=true;
+    const notes=getDayNotes(ds);if(!notes.length)continue;
+    const dt=new Date(curY,curM-1,d);
+    let label=dt.toLocaleDateString('default',{weekday:'short',month:'short',day:'numeric'});
+    if(b.type==='weekend'&&dow(curY,curM,d)===6&&!notes.every(n=>n.override)){
+      const sun=new Date(curY,curM-1,d+1);
+      label=`${label} to ${sun.toLocaleDateString('default',{weekday:'short',month:'short',day:'numeric'})}`;
+    }
+    rows.push(`<div class="note-row"><div class="note-date">${label}</div><div class="note-text">${notes.map(n=>`<div class="${n.override?'note-override':''}">${n.text}</div>`).join('')}</div></div>`);
+  }
+  // Manager overrides for weeks touching this month
+  const seen=new Set();
+  for(let d=1;d<=days;d++){
+    const mon=getMondayKey(curY,curM,d);if(seen.has(mon))continue;seen.add(mon);
+    const ov=S.mgrOverrides[mon];if(!ov||!ov.manager)continue;
+    const md=new Date(mon);
+    rows.push(`<div class="note-row"><div class="note-date">Week of ${md.toLocaleDateString('default',{month:'short',day:'numeric'})}</div><div class="note-text"><div class="note-override">Manually changed: ${escH(tName(ov.manager))} replaced ${escH(tName(S.mgrSchedule[mon]))} as on-call manager.${ov.reason?' Reason: '+escH(ov.reason):''}</div></div></div>`);
+  }
+  sec.style.display='block';
+  document.getElementById('notesIntro').innerHTML=(rows.length?'Days marked with <span class="cal-note-flag" style="position:static;display:inline-block;">i</span> on the calendar are explained below.':'Every day this month follows the normal rotation.')
+    +(legacy?' This month was generated before schedule notes were added, so only days off, holiday changes, and manual changes are explained. Months generated from now on will show every reason.':'');
+  document.getElementById('notesList').innerHTML=rows.join('');
+}
 function changeMonth(dir){curM+=dir;if(curM>12){curM=1;curY++;}if(curM<1){curM=12;curY--;}renderCalendar();}
 function openOverrideModal(ds,eff,hol){
   overrideDateStr=ds;
@@ -1137,6 +1267,8 @@ function openOverrideModal(ds,eff,hol){
   const existing=S.overrides[ds]||{};
   document.getElementById('ovReason').value=existing.reason||'';
   document.getElementById('overrideInfo').textContent=(hol?`Holiday: ${hol.name}. `:'')+'Select a replacement for any slot. Overrides affect this day only and do not change the rotation.';
+  const _dn=getDayNotes(ds).filter(n=>!n.override);
+  if(_dn.length)document.getElementById('overrideInfo').innerHTML+='<br><br><strong>Why this day differs:</strong> '+_dn.map(n=>n.text).join(' ');
   const slotsEl=document.getElementById('overrideSlots');slotsEl.innerHTML='';
   function mkSlot(lbl,key,curId,pool){
     const div=document.createElement('div');div.className='form-group';
