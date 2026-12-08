@@ -63,6 +63,10 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
 .cal-entry.dayoff{background:#F1EFE8;color:#888780;font-style:italic;font-size:9px}
 .cal-cell{position:relative}
 .cal-note-flag{position:absolute;top:4px;right:5px;width:14px;height:14px;border-radius:50%;background:#185FA5;color:#fff;font-size:9px;font-weight:600;line-height:14px;text-align:center;font-style:normal}
+.ov-warn{margin-top:10px;background:#FCEBEB;border:0.5px solid #F09595;color:#A32D2D;border-radius:6px;padding:8px 11px;font-size:12px;line-height:1.5}
+.ov-warn ul{margin:4px 0 0 16px;padding:0}
+.cal-note-flag.warn{background:#E24B4A}
+.note-warn{color:#A32D2D;font-weight:500}
 .notes-section{margin-top:14px;border-top:0.5px solid rgba(0,0,0,.12);padding-top:14px}
 .notes-intro{font-size:12px;color:#5f5e5a;margin-bottom:10px;line-height:1.5}
 .note-row{display:flex;gap:12px;padding:7px 0;border-bottom:0.5px solid rgba(0,0,0,.08);font-size:12px;line-height:1.5}
@@ -342,6 +346,11 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
     <div class="modal-title" id="overrideModalTitle">Edit Day Assignment</div>
     <div id="overrideInfo" style="font-size:12px;color:#5f5e5a;margin-bottom:11px;line-height:1.5;"></div>
     <div id="overrideSlots"></div>
+    <label id="ovBlockWrap" style="display:none;font-size:12px;color:#1a1a1a;margin-top:4px;align-items:center;gap:6px;cursor:pointer;">
+      <input type="checkbox" id="ovWholeBlock" checked onchange="updateOvWarnings()" style="width:auto;margin:0;">
+      <span id="ovBlockLabel">Apply to the whole weekend</span>
+    </label>
+    <div id="ovWarnings" class="ov-warn" style="display:none;"></div>
     <div class="form-group" style="margin-top:9px;"><div class="form-label">Reason (optional)</div>
       <input type="text" id="ovReason" placeholder="e.g. Swap, sick day, vacation">
     </div>
@@ -1127,7 +1136,7 @@ function getEffective(ds){
   const[y,m]=ds.split('-').map(Number);
   const base=(S.schedules[mkKey(y,m)]||{})[ds];if(!base)return null;
   const ov=S.overrides[ds]||{},e={...base,_ov:{}};
-  if(base.type==='weekday'){if(ov.tech){e.tech=ov.tech;e._ov.tech=true;}}
+  if(base.type==='weekday'){if(ov.tech){e.tech=ov.tech;e._ov.tech=true;}if(ov.trainee&&base.trainee!==undefined){e.trainee=ov.trainee;e._ov.trainee=true;}}
   else{if(ov.primary){e.primary=ov.primary;e._ov.primary=true;}if(ov.backup){e.backup=ov.backup;e._ov.backup=true;}if(ov.trainee){e.trainee=ov.trainee;e._ov.trainee=true;}}
   if(ov.reason)e._reason=ov.reason;return e;
 }
@@ -1178,7 +1187,7 @@ function renderCalendar(){
     }
     if(hasSched&&eff){
       const dn=getDayNotes(ds);
-      if(dn.length)html+=`<span class="cal-note-flag" title="${dn.map(n=>n.text.replace(/<[^>]*>/g,'')).join('&#10;')}">i</span>`;
+      if(dn.length)html+=`<span class="cal-note-flag${dn.some(n=>n.warn)?' warn':''}" title="${dn.map(n=>n.text.replace(/<[^>]*>/g,'')).join('&#10;')}">i</span>`;
     }
     cell.innerHTML=html;
     if(hasSched&&eff)cell.onclick=()=>openOverrideModal(ds,eff,hol);
@@ -1260,6 +1269,7 @@ function getDayNotes(ds){
   if(ov){
     const labels={tech:'on-call technician',primary:'Primary',backup:'Backup',trainee:'Trainee'};
     Object.keys(labels).forEach(k=>{if(ov[k]&&ov[k]!==b[k])out.push({text:`Manually changed: ${escH(nName(ov[k]))} replaced ${escH(nName(b[k]))} as ${labels[k]}.${ov.reason?' Reason: '+escH(ov.reason):''}`,override:true});});
+    if(out.some(n=>n.override))dateIssues(ds).forEach(i=>out.push({text:'Rule warning: '+escH(i),override:true,warn:true}));
   }
   return out;
 }
@@ -1278,7 +1288,7 @@ function renderNotes(hasSched){
       const sun=new Date(curY,curM-1,d+1);
       label=`${label} to ${sun.toLocaleDateString('default',{weekday:'short',month:'short',day:'numeric'})}`;
     }
-    rows.push(`<div class="note-row"><div class="note-date">${label}</div><div class="note-text">${notes.map(n=>`<div class="${n.override?'note-override':''}">${n.text}</div>`).join('')}</div></div>`);
+    rows.push(`<div class="note-row"><div class="note-date">${label}</div><div class="note-text">${notes.map(n=>`<div class="${n.warn?'note-warn':n.override?'note-override':''}">${n.text}</div>`).join('')}</div></div>`);
   }
   // Manager overrides for weeks touching this month
   const seen=new Set();
@@ -1289,11 +1299,91 @@ function renderNotes(hasSched){
     rows.push(`<div class="note-row"><div class="note-date">Week of ${md.toLocaleDateString('default',{month:'short',day:'numeric'})}</div><div class="note-text"><div class="note-override">Manually changed: ${escH(tName(ov.manager))} replaced ${escH(tName(S.mgrSchedule[mon]))} as on-call manager.${ov.reason?' Reason: '+escH(ov.reason):''}</div></div></div>`);
   }
   sec.style.display='block';
-  document.getElementById('notesIntro').innerHTML=(rows.length?'Days marked with <span class="cal-note-flag" style="position:static;display:inline-block;">i</span> on the calendar are explained below.':'Every day this month follows the normal rotation.')
+  document.getElementById('notesIntro').innerHTML=(rows.length?'Days marked with <span class="cal-note-flag" style="position:static;display:inline-block;">i</span> on the calendar are explained below. A red <span class="cal-note-flag warn" style="position:static;display:inline-block;">i</span> means a manual change breaks a scheduling rule.':'Every day this month follows the normal rotation.')
     +(legacy?' This month was generated before schedule notes were added, so only days off, holiday changes, and manual changes are explained. Months generated from now on will show every reason.':'');
   document.getElementById('notesList').innerHTML=rows.join('');
 }
 function changeMonth(dir){curM+=dir;if(curM>12){curM=1;curY++;}if(curM<1){curM=12;curY--;}renderCalendar();}
+// ── Rule checks for a day (uses effective assignments, i.e. after overrides) ──
+function _dsParts(ds){return ds.split('-').map(Number);}
+function _effAt(y,m,d){return getEffective(dstr(y,m,d));}
+function dateIssues(ds){
+  const[y,m,d]=_dsParts(ds),e=getEffective(ds);if(!e)return[];
+  const w=dow(y,m,d),out=[],N=id=>nName(id);
+  const fmt=a=>new Date(a[0],a[1]-1,a[2]).toLocaleDateString('default',{weekday:'short',month:'short',day:'numeric'});
+  const people=e.type==='weekday'?[['tech',e.tech]]:[['primary',e.primary],['backup',e.backup]];
+  if(e.trainee)people.push(['trainee',e.trainee]);
+  people.forEach(([k,id])=>{const t=getTech(id);if(!t)return;
+    if(isBirthday(t,y,m,d))out.push(`${t.name} is off for their birthday that day.`);
+    else if(hasDayOff(id,ds))out.push(`${t.name} requested that day off.`);});
+  if(e.type==='weekend'){
+    if(e.primary&&e.primary===e.backup)out.push(`${N(e.primary)} is listed as both Primary and Backup.`);
+    const pj=getTech(e.primary),bj=getTech(e.backup);
+    if(pj&&bj&&pj.jets!=='Jets'&&bj.jets!=='Jets')out.push(`Neither ${pj.name} nor ${bj.name} can jet. Each weekend crew needs at least one jetter.`);
+    const sat=w===6?[y,m,d]:addDays(y,m,d,-1);
+    const fri=addDays(...sat,-1),mon=addDays(...sat,2);
+    [[fri,'Friday before'],[mon,'Monday after']].forEach(([a,lbl])=>{const we=_effAt(...a);
+      if(we&&we.type==='weekday'&&[e.primary,e.backup].includes(we.tech))out.push(`${N(we.tech)} is also the weekday tech the ${lbl} (${fmt(a)}), which makes back-to-back on-call.`);});
+    const other=w===6?addDays(y,m,d,1):addDays(y,m,d,-1),oe=_effAt(...other);
+    if(oe&&oe.type==='weekend'&&(oe.primary!==e.primary||oe.backup!==e.backup||oe.trainee!==e.trainee))
+      out.push(`Saturday and Sunday have different crews (${fmt(other)} is different). The weekend is normally one block.`);
+    const fe=_effAt(...fri);
+    if(fe&&fe.type==='weekday'&&fe.trainee&&e.trainee&&fe.trainee!==e.trainee)out.push(`The trainee differs from Friday (${fmt(fri)}). The trainee block is normally Friday through Sunday.`);
+  }else if(w===5||w===1){
+    const sat=w===5?addDays(y,m,d,1):addDays(y,m,d,-2),se=_effAt(...sat);
+    if(se&&se.type==='weekend'&&[se.primary,se.backup].includes(e.tech))out.push(`${N(e.tech)} is also on the weekend crew (${fmt(sat)}), which makes back-to-back on-call.`);
+    if(w===5&&e.trainee&&se&&se.trainee&&se.trainee!==e.trainee)out.push(`The trainee differs from Saturday (${fmt(sat)}). The trainee block is normally Friday through Sunday.`);
+  }
+  const hol=holsInMonth(y,m).find(h=>h.day===d);
+  if(hol){const ids=e.type==='weekday'?[e.tech]:[e.primary,e.backup];
+    ids.forEach(id=>{const h=(S.holidayHistory[id]||{})[hol.key]||[];if(h.includes(y-1))out.push(`${N(id)} worked ${hol.name} last year.`);});}
+  return[...new Set(out)];
+}
+// Dates an override on ds should also apply to when "whole block" is checked.
+function blockTargets(ds,eff){
+  const[y,m,d]=_dsParts(ds),w=dow(y,m,d),t=[];
+  const has=a=>!!(S.schedules[mkKey(a[0],a[1])]||{})[dstr(...a)];
+  if(eff.type==='weekend'){
+    const sat=w===6?[y,m,d]:addDays(y,m,d,-1),sun=addDays(...sat,1),fri=addDays(...sat,-1);
+    [sat,sun].forEach(a=>{if(dstr(...a)!==ds&&has(a))t.push({ds:dstr(...a),keys:['primary','backup','trainee']});});
+    if(has(fri))t.push({ds:dstr(...fri),keys:['trainee']});
+  }else if(w===5&&eff.trainee!==undefined){
+    const sat=addDays(y,m,d,1),sun=addDays(y,m,d,2);
+    [sat,sun].forEach(a=>{if(has(a))t.push({ds:dstr(...a),keys:['trainee']});});
+  }
+  return t;
+}
+function readOvForm(){
+  const ov={};['tech','primary','backup','trainee'].forEach(k=>{const el=document.getElementById('ov_'+k);if(el&&el.value)ov[k]=el.value;});
+  const r=document.getElementById('ovReason').value.trim();if(r)ov.reason=r;return ov;
+}
+// Build the full set of override changes the form would make.
+function plannedOverrides(){
+  const ds=overrideDateStr,eff=getEffective(ds),form=readOvForm(),plan={};
+  plan[ds]=form;
+  const whole=document.getElementById('ovWholeBlock').checked&&document.getElementById('ovBlockWrap').style.display!=='none';
+  if(whole)blockTargets(ds,eff).forEach(({ds:o,keys})=>{
+    const cur={...(S.overrides[o]||{})};
+    keys.forEach(k=>{if(document.getElementById('ov_'+k)){if(form[k])cur[k]=form[k];else delete cur[k];}});
+    if(form.reason&&keys.some(k=>form[k]))cur.reason=form.reason;
+    plan[o]=cur;
+  });
+  return plan;
+}
+function issuesForPlan(plan){
+  const saved={};Object.keys(plan).forEach(d=>{saved[d]=S.overrides[d];S.overrides[d]=plan[d];});
+  let issues=[];
+  try{Object.keys(plan).forEach(d=>{issues=issues.concat(dateIssues(d));});}
+  finally{Object.keys(saved).forEach(d=>{if(saved[d]===undefined)delete S.overrides[d];else S.overrides[d]=saved[d];});}
+  return[...new Set(issues)];
+}
+function updateOvWarnings(){
+  const box=document.getElementById('ovWarnings');if(!overrideDateStr||!box)return;
+  const issues=issuesForPlan(plannedOverrides());
+  if(!issues.length){box.style.display='none';box.innerHTML='';return;}
+  box.style.display='block';
+  box.innerHTML='<strong>This would break a scheduling rule:</strong><ul>'+issues.map(i=>`<li>${escH(i)}</li>`).join('')+'</ul>You can still save it.';
+}
 function openOverrideModal(ds,eff,hol){
   overrideDateStr=ds;
   const[y,m,d]=ds.split('-').map(Number);
@@ -1312,17 +1402,21 @@ function openOverrideModal(ds,eff,hol){
     div.appendChild(l);div.appendChild(sel);slotsEl.appendChild(div);
   }
   const techs=S.technicians.filter(t=>t.role==='Technician'),trainees=S.technicians.filter(t=>t.role==='Trainee');
-  if(eff.type==='weekday')mkSlot('Weekday on-call','tech',eff.tech,techs);
+  if(eff.type==='weekday'){mkSlot('Weekday on-call','tech',eff.tech,techs);if(eff.trainee!==undefined&&dow(..._dsParts(ds))===5)mkSlot('Trainee (Friday through Sunday block)','trainee',eff.trainee,trainees);}
   else{mkSlot('Primary','primary',eff.primary,techs);mkSlot('Backup','backup',eff.backup,techs);mkSlot('Trainee','trainee',eff.trainee,trainees);}
+  slotsEl.querySelectorAll('select').forEach(s=>s.addEventListener('change',updateOvWarnings));
+  const wrap=document.getElementById('ovBlockWrap'),tg=blockTargets(ds,eff);
+  wrap.style.display=tg.length?'flex':'none';document.getElementById('ovWholeBlock').checked=true;
+  document.getElementById('ovBlockLabel').textContent=eff.type==='weekend'?'Apply to the whole weekend (Saturday and Sunday, plus the Friday trainee)':'Apply the trainee change to Saturday and Sunday too';
+  setTimeout(updateOvWarnings,0);
   document.getElementById('overrideModal').style.display='flex';
 }
 function saveOverrides(){
   const ds=overrideDateStr;if(!ds)return;
-  const reason=document.getElementById('ovReason').value.trim();
-  const slots=['tech','primary','backup','trainee'],ov={};
-  slots.forEach(k=>{const el=document.getElementById('ov_'+k);if(el&&el.value)ov[k]=el.value;});
-  if(reason)ov.reason=reason;
-  if(Object.keys(ov).filter(k=>k!=='reason').length)S.overrides[ds]=ov;else delete S.overrides[ds];
+  const plan=plannedOverrides(),issues=issuesForPlan(plan);
+  if(issues.length&&!confirm('This change breaks a scheduling rule:\n\n- '+issues.join('\n- ')+'\n\nSave anyway?'))return;
+  Object.keys(plan).forEach(d=>{const ov=plan[d];
+    if(Object.keys(ov).filter(k=>k!=='reason').length)S.overrides[d]=ov;else delete S.overrides[d];});
   save();closeModal('overrideModal');renderCalendar();showAlert('schedAlert','Override saved.','success');
 }
 function openMgrOverrideModal(mondayKey,label){
