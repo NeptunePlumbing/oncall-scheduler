@@ -67,6 +67,7 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
 .ov-warn ul{margin:4px 0 0 16px;padding:0}
 .cal-note-flag.warn{background:#E24B4A}
 .note-warn{color:#A32D2D;font-weight:500}
+.hol-row{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:0.5px solid rgba(0,0,0,.08);font-size:13px}
 .notes-section{margin-top:14px;border-top:0.5px solid rgba(0,0,0,.12);padding-top:14px}
 .notes-intro{font-size:12px;color:#5f5e5a;margin-bottom:10px;line-height:1.5}
 .note-row{display:flex;gap:12px;padding:7px 0;border-bottom:0.5px solid rgba(0,0,0,.08);font-size:12px;line-height:1.5}
@@ -226,6 +227,7 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
       <div class="tabs">
         <button class="tab active" onclick="showTab('tab-days')">On-Call Days</button>
         <button class="tab" onclick="showTab('tab-holidays')">Holiday History</button>
+        <button class="tab" onclick="showTab('tab-history')">Change History</button>
       </div>
       <div class="sub-panel active" id="tab-days">
         <div class="card">
@@ -245,6 +247,15 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
         <div class="card">
           <div class="card-header"><div style="font-weight:500;">Holiday Assignment History</div></div>
           <div id="holidayHistoryTable"><div class="empty-state">No holiday data yet.</div></div>
+        </div>
+      </div>
+      <div class="sub-panel" id="tab-history">
+        <div class="card">
+          <div class="card-header">
+            <div style="font-weight:500;">Change History</div>
+            <input type="text" id="changeLogSearch" placeholder="Search names, dates, changes" style="width:240px;" oninput="renderChangeLog()">
+          </div>
+          <div id="changeLogTable"></div>
         </div>
       </div>
     </div>
@@ -306,8 +317,27 @@ input:focus,select:focus{outline:2px solid #378ADD;outline-offset:1px}
         </div>
       </div>
       <div class="card">
+        <div class="card-header"><div style="font-weight:500;">Holidays</div></div>
+        <div style="font-size:12px;color:#5f5e5a;margin-bottom:9px;">These holidays get the holiday fairness rules. Changes apply to months generated from now on.</div>
+        <div id="holidayList"></div>
+        <div class="flex-row" style="flex-wrap:wrap;gap:8px;margin-top:11px;align-items:flex-end;">
+          <div><div class="form-label">Name</div><input type="text" id="holName" placeholder="e.g. Veterans Day" style="width:170px;"></div>
+          <div><div class="form-label">Date</div><select id="holType" onchange="onHolTypeChange()" style="width:auto;"><option value="fixed">Same date every year</option><option value="nth">A weekday of the month</option></select></div>
+          <div id="holNthFields" style="display:none;gap:6px;align-items:flex-end;">
+            <div><div class="form-label">Which</div><select id="holN" style="width:auto;"><option value="1">First</option><option value="2">Second</option><option value="3">Third</option><option value="4">Fourth</option><option value="-1">Last</option></select></div>
+            <div><div class="form-label">Weekday</div><select id="holWeekday" style="width:auto;"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></div>
+          </div>
+          <div><div class="form-label">Month</div><select id="holMonth" style="width:auto;"><option value="1">January</option><option value="2">February</option><option value="3">March</option><option value="4">April</option><option value="5">May</option><option value="6">June</option><option value="7">July</option><option value="8">August</option><option value="9">September</option><option value="10">October</option><option value="11">November</option><option value="12">December</option></select></div>
+          <div id="holFixedFields" style="gap:6px;align-items:flex-end;"><div><div class="form-label">Day</div><input type="number" id="holDay" min="1" max="31" style="width:70px;"></div></div>
+          <button class="btn sm primary" onclick="addHoliday()">Add holiday</button>
+          <button class="btn sm" onclick="resetHolidays()">Reset to original 8</button>
+        </div>
+      </div>
+      <div class="card">
         <div class="card-header"><div style="font-weight:500;">Data Management</div></div>
+        <div style="font-size:12px;color:#5f5e5a;margin-bottom:9px;line-height:1.5;">Backups are saved automatically to SharePoint (WeeklyServiceMeeting site, Documents, OnCallScheduler, Backups): once a day, after each month is generated, and before a month is deleted or a backup is imported. <span id="backupInfo"></span></div>
         <div class="flex-row" style="flex-wrap:wrap;gap:8px;">
+          <button class="btn sm" onclick="backupNow('manual')">Back up now</button>
           <button class="btn sm" onclick="exportData()">Export backup (JSON)</button>
           <button class="btn sm" onclick="importDataPrompt()">Import backup (JSON)</button>
           <button class="btn sm danger" onclick="clearAllData()">Clear all data</button>
@@ -497,20 +527,78 @@ async function getListId(){
   return spListId;
 }
 
+// ── Storage ──────────────────────────────────────────────────────
+// Data lives in a JSON file in the WeeklyServiceMeeting site's Documents library:
+//   Documents/OnCallScheduler/scheduler-data.json   (no size limit)
+// The SharePoint list item (OnCallSchedulerData/SchedulerState) is the old
+// location; it is read once to migrate, then left as-is. It caps out at
+// about 64,000 characters, which the schedule data would soon exceed.
+// Saves send the file's eTag (If-Match) so two people can't silently
+// overwrite each other's changes.
+const DATA_FOLDER='OnCallScheduler',DATA_FILE='scheduler-data.json',BACKUP_FOLDER='OnCallScheduler/Backups';
+let storageMode=null,fileETag=null,lastBackupInfo=null,savePending=false,saveInFlight=false;
+function fileUrl(siteId,path){return `${GRAPH_BASE}/sites/${siteId}/drive/root:/${path.split('/').map(encodeURIComponent).join('/')}`;}
+async function graphRaw(url,options={}){const token=await getToken();return fetch(url,{...options,headers:{'Authorization':`Bearer ${token}`,...(options.headers||{})}});}
+async function ensureFolder(siteId,path){
+  let parent='';
+  for(const seg of path.split('/')){
+    const full=parent?parent+'/'+seg:seg;
+    const r=await graphRaw(fileUrl(siteId,full));
+    if(r.status===404){
+      const purl=parent?fileUrl(siteId,parent)+':/children':`${GRAPH_BASE}/sites/${siteId}/drive/root/children`;
+      const c=await graphRaw(purl,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:seg,folder:{},'@microsoft.graph.conflictBehavior':'fail'})});
+      if(!c.ok&&c.status!==409)throw new Error(`Could not create folder ${full} (${c.status})`);
+    }else if(!r.ok)throw new Error(`Folder check failed for ${full} (${r.status})`);
+    parent=full;
+  }
+}
+async function readFileMeta(siteId){
+  const r=await graphRaw(fileUrl(siteId,DATA_FOLDER+'/'+DATA_FILE));
+  if(r.status===404)return null;
+  if(!r.ok)throw new Error(`Data file error ${r.status}: ${await r.text()}`);
+  return r.json();
+}
+async function readDataFile(siteId){
+  const meta=await readFileMeta(siteId);if(!meta)return null;
+  const c=await fetch(meta['@microsoft.graph.downloadUrl'],{cache:'no-store'}); // pre-authenticated link
+  if(!c.ok)throw new Error(`Data file download error ${c.status}`);
+  return{data:await c.json(),eTag:meta.eTag,by:meta.lastModifiedBy&&meta.lastModifiedBy.user?meta.lastModifiedBy.user.displayName:null};
+}
+async function writeDataFile(siteId,json,eTag){
+  const h={'Content-Type':'application/json'};if(eTag)h['If-Match']=eTag;
+  return graphRaw(fileUrl(siteId,DATA_FOLDER+'/'+DATA_FILE)+':/content',{method:'PUT',headers:h,body:json});
+}
+async function loadFromList(){
+  const siteId=await getSiteId();
+  const listId=await getListId();
+  const data=await graphFetch(`${GRAPH_BASE}/sites/${siteId}/lists/${listId}/items?$filter=fields/Title eq '${ITEM_TITLE}'&$expand=fields`,{
+    headers:{'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'}
+  });
+  if(data.value&&data.value.length>0){
+    spItemId=data.value[0].id;
+    const json=data.value[0].fields.SchedulerJSON;
+    if(json)S=JSON.parse(json);
+  }
+}
 async function loadState(){
   setSaveIndicator('loading');
   try{
     const siteId=await getSiteId();
-    const listId=await getListId();
-    const data=await graphFetch(`${GRAPH_BASE}/sites/${siteId}/lists/${listId}/items?$filter=fields/Title eq '${ITEM_TITLE}'&$expand=fields`,{
-      headers:{'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'}
-    });
-    if(data.value&&data.value.length>0){
-      spItemId=data.value[0].id;
-      const json=data.value[0].fields.SchedulerJSON;
-      if(json)S=JSON.parse(json);
+    let f;
+    try{f=await readDataFile(siteId);}catch(e){console.warn('File storage unavailable:',e.message);f=undefined;}
+    if(f){S=f.data;fileETag=f.eTag;storageMode='file';}
+    else{
+      await loadFromList();storageMode='list';
+      if(f===null){ // file doesn't exist yet: copy the list data into the file (one-time move)
+        try{
+          await ensureFolder(siteId,DATA_FOLDER);
+          const r=await writeDataFile(siteId,JSON.stringify(S),null);
+          if(r.ok){const m=await r.json();fileETag=m.eTag;storageMode='file';}
+        }catch(e){console.warn('Could not move data to file storage:',e.message);}
+      }
     }
     setSaveIndicator('');
+    dailyBackup();
   }catch(e){
     console.error('Load error:',e.message);
     setSaveIndicator('error');
@@ -521,34 +609,125 @@ async function loadState(){
 
 let saveTimer=null;
 function save(){
-  clearTimeout(saveTimer);
+  clearTimeout(saveTimer);savePending=true;
   saveTimer=setTimeout(()=>_doSave(),800);
 }
 
 async function _doSave(){
+  savePending=false;saveInFlight=true;
   setSaveIndicator('saving');
   const json=JSON.stringify(S);
   try{localStorage.setItem('neptune_fallback',json);}catch(_){}
   try{
     const siteId=await getSiteId();
-    const listId=await getListId();
-    const fields={Title:ITEM_TITLE,SchedulerJSON:json};
-    if(spItemId){
-      await graphFetch(`${GRAPH_BASE}/sites/${siteId}/lists/${listId}/items/${spItemId}/fields`,{
-        method:'PATCH',body:JSON.stringify(fields)
-      });
+    if(storageMode==='file'){
+      const r=await writeDataFile(siteId,json,fileETag);
+      if(r.status===412){await handleConflict(siteId);return;}
+      if(!r.ok)throw new Error(`Save failed (${r.status}): ${await r.text()}`);
+      const m=await r.json();fileETag=m.eTag;
     }else{
-      const res=await graphFetch(`${GRAPH_BASE}/sites/${siteId}/lists/${listId}/items`,{
-        method:'POST',body:JSON.stringify({fields})
-      });
-      spItemId=res.id;
+      if(json.length>63000)throw new Error('The schedule data is too large for the SharePoint list (about 64,000 characters max), and the data file could not be used.');
+      const listId=await getListId();
+      const fields={Title:ITEM_TITLE,SchedulerJSON:json};
+      if(spItemId){
+        await graphFetch(`${GRAPH_BASE}/sites/${siteId}/lists/${listId}/items/${spItemId}/fields`,{method:'PATCH',body:JSON.stringify(fields)});
+      }else{
+        const res=await graphFetch(`${GRAPH_BASE}/sites/${siteId}/lists/${listId}/items`,{method:'POST',body:JSON.stringify({fields})});
+        spItemId=res.id;
+      }
     }
     setSaveIndicator('saved');
     setTimeout(()=>setSaveIndicator(''),2500);
   }catch(e){
     console.error('Save error:',e);
     setSaveIndicator('error');
-  }
+    showAlert('schedAlert','Your changes were NOT saved to SharePoint: '+e.message,'error');
+  }finally{saveInFlight=false;}
+}
+// Someone else saved since this page loaded: load their version and tell the user.
+async function handleConflict(siteId){
+  const f=await readDataFile(siteId);
+  S=f.data;fileETag=f.eTag;ensureMasterOrder();syncQueues();rerenderAll();
+  setSaveIndicator('error');
+  alert(`${f.by||'Someone else'} saved changes to the schedule while you were working, so your most recent change was NOT saved.\n\nThe latest version is now loaded. Please check it and redo your last change.`);
+}
+// When the user comes back to the tab, pick up changes others saved.
+async function checkForRemoteChanges(){
+  if(storageMode!=='file'||savePending||saveInFlight)return;
+  if([...document.querySelectorAll('.modal-overlay')].some(m=>m.style.display==='flex'))return;
+  try{
+    const siteId=await getSiteId(),meta=await readFileMeta(siteId);
+    if(!meta||meta.eTag===fileETag)return;
+    const f=await readDataFile(siteId);if(savePending||saveInFlight)return;
+    S=f.data;fileETag=f.eTag;ensureMasterOrder();syncQueues();rerenderAll();
+    showAlert('schedAlert',`Updated with changes saved by ${f.by||'another user'}.`,'success');
+  }catch(e){console.warn('Refresh check failed',e.message);}
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkForRemoteChanges();});
+window.addEventListener('focus',()=>checkForRemoteChanges());
+function rerenderAll(){
+  try{renderCalendar();}catch(_){}
+  try{renderTechTable();}catch(_){}
+  try{renderGeneratePanel();}catch(_){}
+  try{renderHolidaySettings();}catch(_){}
+}
+// ── Automatic backups to Documents/OnCallScheduler/Backups ──
+async function backupNow(reason,quiet){
+  const json=JSON.stringify(S); // capture now, before any change that follows
+  if(storageMode!=='file'){if(!quiet)showAlert('genAlert','Automatic backups need the SharePoint data file, which is not available.','warn');return;}
+  try{
+    const siteId=await getSiteId();await ensureFolder(siteId,BACKUP_FOLDER);
+    const d=new Date(),stamp=`${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    const name=`backup-${stamp}${reason?'-'+reason.replace(/[^A-Za-z0-9]+/g,'-'):''}.json`;
+    const r=await graphRaw(fileUrl(siteId,BACKUP_FOLDER+'/'+name)+':/content',{method:'PUT',headers:{'Content-Type':'application/json'},body:json});
+    if(!r.ok)throw new Error(`Backup failed (${r.status})`);
+    const m=await r.json();lastBackupInfo={name,when:d,url:m.webUrl};renderBackupInfo();
+    if(!quiet)showAlert('genAlert','Backup saved to SharePoint.','success');
+  }catch(e){console.warn('Backup failed',e);if(!quiet)showAlert('genAlert','Backup failed: '+e.message,'error');}
+}
+function dailyBackup(){
+  const today=new Date().toISOString().slice(0,10);
+  try{if(localStorage.getItem('neptune_last_backup_day')===today)return;localStorage.setItem('neptune_last_backup_day',today);}catch(_){}
+  backupNow('daily',true);
+}
+const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December'];
+const WEEKDAYS=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+function holidayRuleText(h){
+  if(h.type==='nth')return`${h.n===-1?'Last':['First','Second','Third','Fourth'][h.n-1]} ${WEEKDAYS[h.weekday]} in ${MONTHS[h.month-1]}`;
+  return`${MONTHS[h.month-1]} ${h.day}`;
+}
+function sortHolidays(list){const y=new Date().getFullYear();const dt=h=>{const save=S.holidays;S.holidays=[h];const d=holidayDate(h.key,y);S.holidays=save;return d?d.getTime():0;};return list.slice().sort((a,b)=>dt(a)-dt(b));}
+function renderHolidaySettings(){
+  const el=document.getElementById('holidayList');if(!el)return;
+  const y=new Date().getFullYear();
+  el.innerHTML=HOLS().map(h=>{const d=holidayDate(h.key,y);return`<div class="hol-row"><div><strong>${escH(h.name)}</strong> <span style="color:#5f5e5a;">${holidayRuleText(h)}${d?' (this year: '+d.toLocaleDateString('default',{weekday:'short',month:'short',day:'numeric'})+')':''}</span></div><button class="btn sm danger" onclick="removeHoliday('${h.key}')">Remove</button></div>`;}).join('');
+  onHolTypeChange();
+}
+function onHolTypeChange(){const t=document.getElementById('holType');if(!t)return;document.getElementById('holFixedFields').style.display=t.value==='fixed'?'flex':'none';document.getElementById('holNthFields').style.display=t.value==='nth'?'flex':'none';}
+function addHoliday(){
+  const name=document.getElementById('holName').value.trim();if(!name){alert('Enter a holiday name.');return;}
+  const type=document.getElementById('holType').value,month=+document.getElementById('holMonth').value;
+  let key=name.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+  const list=HOLS().slice();if(list.some(h=>h.key===key))key+='_'+uid();
+  const h={key,name,type,month};
+  if(type==='fixed'){h.day=+document.getElementById('holDay').value;if(!(h.day>=1&&h.day<=31)){alert('Enter a day of the month.');return;}}
+  else{h.n=+document.getElementById('holN').value;h.weekday=+document.getElementById('holWeekday').value;}
+  list.push(h);S.holidays=sortHolidays(list);
+  logChange(`Added holiday ${name} (${holidayRuleText(h)})`);save();renderHolidaySettings();
+  document.getElementById('holName').value='';showAlert('genAlert',`${name} added. It applies to months generated from now on.`,'success');
+}
+function removeHoliday(key){
+  const h=HOLS().find(x=>x.key===key);if(!h)return;
+  if(!confirm(`Remove ${h.name} from the holiday list?\n\nMonths already generated are not changed. Past holiday history for it is kept.`))return;
+  S.holidays=HOLS().filter(x=>x.key!==key);logChange(`Removed holiday ${h.name}`);save();renderHolidaySettings();
+}
+function resetHolidays(){
+  if(!confirm('Reset the holiday list to the original eight holidays?'))return;
+  delete S.holidays;logChange('Reset the holiday list to the original eight holidays');save();renderHolidaySettings();
+}
+function renderBackupInfo(){
+  const el=document.getElementById('backupInfo');if(!el)return;
+  el.innerHTML=lastBackupInfo?`Last backup: ${lastBackupInfo.when.toLocaleString()} (<a href="${lastBackupInfo.url}" target="_blank" rel="noopener">open in SharePoint</a>)`:'';
 }
 
 function setSaveIndicator(state){
@@ -562,16 +741,18 @@ function setSaveIndicator(state){
 }
 
 // ── App State ────────────────────────────────────────────────────
-const HOLIDAYS=[
-  {key:'new_years_day',name:"New Year's Day",month:1,day:1},
-  {key:'memorial_day',name:"Memorial Day",rule:'last_monday_may'},
-  {key:'independence_day',name:"Independence Day",month:7,day:4},
-  {key:'labor_day',name:"Labor Day",rule:'first_monday_sep'},
-  {key:'thanksgiving',name:"Thanksgiving",rule:'fourth_thursday_nov'},
-  {key:'christmas_eve',name:"Christmas Eve",month:12,day:24},
-  {key:'christmas',name:"Christmas Day",month:12,day:25},
-  {key:'new_years_eve',name:"New Year's Eve",month:12,day:31}
+const DEFAULT_HOLIDAYS=[
+  {key:'new_years_day',name:"New Year's Day",type:'fixed',month:1,day:1},
+  {key:'memorial_day',name:"Memorial Day",type:'nth',month:5,weekday:1,n:-1},
+  {key:'independence_day',name:"Independence Day",type:'fixed',month:7,day:4},
+  {key:'labor_day',name:"Labor Day",type:'nth',month:9,weekday:1,n:1},
+  {key:'thanksgiving',name:"Thanksgiving",type:'nth',month:11,weekday:4,n:4},
+  {key:'christmas_eve',name:"Christmas Eve",type:'fixed',month:12,day:24},
+  {key:'christmas',name:"Christmas Day",type:'fixed',month:12,day:25},
+  {key:'new_years_eve',name:"New Year's Eve",type:'fixed',month:12,day:31}
 ];
+// Holidays can be edited on the Generate tab (stored in S.holidays); defaults otherwise.
+function HOLS(){return(S.holidays&&S.holidays.length)?S.holidays:DEFAULT_HOLIDAYS;}
 let S={
   technicians:[],schedules:{},overrides:{},
   rotationState:{wdQueue:[],weQueue:[],trQueue:[],mgQueue:[],wdCycleCount:0,wdMakeupPending:[]},
@@ -596,6 +777,7 @@ function dstr(y,m,d){return `${y}-${p2(m)}-${p2(d)}`;}
 function mkKey(y,m){return `${y}-${p2(m)}`;}
 function daysInMonth(y,m){return new Date(y,m,0).getDate();}
 function dow(y,m,d){return new Date(y,m-1,d).getDay();}
+function isActive(t){return !!t&&t.active!==false;}
 function getTech(id){return S.technicians.find(t=>t.id===id)||null;}
 function tName(id){const t=getTech(id);return t?t.name:'—';}
 function isBirthday(t,y,m,d){if(!t||!t.birthday)return false;const[bm,bd]=t.birthday.split('-').map(Number);return bm===m&&bd===d;}
@@ -607,7 +789,11 @@ function getMondayKey(y,m,d){
   return dstr(dt.getFullYear(),dt.getMonth()+1,dt.getDate());
 }
 function holidayDate(key,year){
-  const h=HOLIDAYS.find(x=>x.key===key);if(!h)return null;
+  const h=HOLS().find(x=>x.key===key);if(!h)return null;
+  if(h.type==='nth'){
+    if(h.n>0){const d=new Date(year,h.month-1,1);while(d.getDay()!==h.weekday)d.setDate(d.getDate()+1);d.setDate(d.getDate()+7*(h.n-1));return d.getMonth()===h.month-1?d:null;}
+    const d=new Date(year,h.month,0);while(d.getDay()!==h.weekday)d.setDate(d.getDate()-1);return d;
+  }
   if(h.month&&h.day)return new Date(year,h.month-1,h.day);
   if(h.rule==='last_monday_may'){let d=new Date(year,4,31);while(d.getDay()!==1)d.setDate(d.getDate()-1);return d;}
   if(h.rule==='first_monday_sep'){let d=new Date(year,8,1);while(d.getDay()!==1)d.setDate(d.getDate()+1);return d;}
@@ -615,7 +801,7 @@ function holidayDate(key,year){
   return null;
 }
 function holsInMonth(y,m){
-  return HOLIDAYS.map(h=>{const dt=holidayDate(h.key,y);
+  return HOLS().map(h=>{const dt=holidayDate(h.key,y);
     return dt&&dt.getFullYear()===y&&dt.getMonth()+1===m?{...h,day:dt.getDate()}:null;
   }).filter(Boolean);
 }
@@ -630,13 +816,16 @@ function ensureMasterOrder(){
 }
 function syncQueues(){
   ensureMasterOrder();
-  const techIds=S.technicians.filter(t=>t.role==='Technician').map(t=>t.id);
-  const trIds=S.technicians.filter(t=>t.role==='Trainee').map(t=>t.id);
-  const mgIds=S.technicians.filter(t=>t.role==='Manager').map(t=>t.id);
+  // Master order keeps inactive people so they return to their old spot if reactivated;
+  // the live queues only contain active people.
+  const allOf=r=>S.technicians.filter(t=>t.role===r).map(t=>t.id);
+  const techIds=S.technicians.filter(t=>t.role==='Technician'&&isActive(t)).map(t=>t.id);
+  const trIds=S.technicians.filter(t=>t.role==='Trainee'&&isActive(t)).map(t=>t.id);
+  const mgIds=S.technicians.filter(t=>t.role==='Manager'&&isActive(t)).map(t=>t.id);
   function updateMaster(master,pool){const f=master.filter(id=>pool.includes(id));pool.forEach(id=>{if(!f.includes(id))f.push(id);});return f;}
-  S.masterOrder.techs=updateMaster(S.masterOrder.techs,techIds);
-  S.masterOrder.trainees=updateMaster(S.masterOrder.trainees,trIds);
-  S.masterOrder.managers=updateMaster(S.masterOrder.managers,mgIds);
+  S.masterOrder.techs=updateMaster(S.masterOrder.techs,allOf('Technician'));
+  S.masterOrder.trainees=updateMaster(S.masterOrder.trainees,allOf('Trainee'));
+  S.masterOrder.managers=updateMaster(S.masterOrder.managers,allOf('Manager'));
   function syncQ(queue,pool,master){
     const filtered=queue.filter(id=>pool.includes(id));
     const newIds=pool.filter(id=>!filtered.includes(id));
@@ -976,8 +1165,8 @@ function resolveHolidayTech(scheduledId,holKey,year,holsThisMonth,allIds){
   function violates(id){
     const hist=S.holidayHistory[id]||{};
     if(holsThisMonth.some(h=>h.techId===id))return true;
-    const hi=HOLIDAYS.findIndex(h=>h.key===holKey);
-    const prev=hi>0?HOLIDAYS[hi-1]:null,next=hi<HOLIDAYS.length-1?HOLIDAYS[hi+1]:null;
+    const hi=HOLS().findIndex(h=>h.key===holKey);
+    const prev=hi>0?HOLS()[hi-1]:null,next=hi<HOLS().length-1?HOLS()[hi+1]:null;
     if(prev&&holsThisMonth.some(h=>h.techId===id&&h.holKey===prev.key))return true;
     if(next&&holsThisMonth.some(h=>h.techId===id&&h.holKey===next.key))return true;
     if(hist[holKey]&&hist[holKey].includes(year-1))return true;
@@ -988,8 +1177,8 @@ function resolveHolidayTech(scheduledId,holKey,year,holsThisMonth,allIds){
   return scheduledId;
 }
 function holidayReason(id,holKey,year,holsThisMonth){
-  const hi=HOLIDAYS.findIndex(h=>h.key===holKey);
-  const nb=[HOLIDAYS[hi-1],HOLIDAYS[hi+1]].filter(Boolean);
+  const hi=HOLS().findIndex(h=>h.key===holKey);
+  const nb=[HOLS()[hi-1],HOLS()[hi+1]].filter(Boolean);
   for(const h of nb){if(holsThisMonth.some(x=>x.techId===id&&x.holKey===h.key))return{reason:'neighbor',other:h.name};}
   if(holsThisMonth.some(x=>x.techId===id))return{reason:'sameMonth'};
   const hist=(S.holidayHistory[id]||{})[holKey]||[];
@@ -1008,8 +1197,8 @@ function recordHoliday(techId,holKey,year){
   if(!S.holidayHistory[techId][holKey].includes(year))S.holidayHistory[techId][holKey].push(year);
 }
 function generateMonth(y,m){
-  const techs=S.technicians.filter(t=>t.role==='Technician');
-  const trainees=S.technicians.filter(t=>t.role==='Trainee');
+  const techs=S.technicians.filter(t=>t.role==='Technician'&&isActive(t));
+  const trainees=S.technicians.filter(t=>t.role==='Trainee'&&isActive(t));
   if(techs.length<2){showAlert('genAlert','Need at least 2 Technicians.','warn');return false;}
   if(!trainees.length){showAlert('genAlert','Need at least 1 Trainee.','warn');return false;}
   syncQueues();
@@ -1271,6 +1460,7 @@ function getDayNotes(ds){
     Object.keys(labels).forEach(k=>{if(ov[k]&&ov[k]!==b[k])out.push({text:`Manually changed: ${escH(nName(ov[k]))} replaced ${escH(nName(b[k]))} as ${labels[k]}.${ov.reason?' Reason: '+escH(ov.reason):''}`,override:true});});
     if(out.some(n=>n.override))dateIssues(ds).forEach(i=>out.push({text:'Rule warning: '+escH(i),override:true,warn:true}));
   }
+  if(!out.some(n=>n.warn))dateIssues(ds).filter(i=>/requested that day off|birthday/.test(i)).forEach(i=>out.push({text:'Needs attention: '+escH(i)+' Click the day to pick a replacement.',override:true,warn:true}));
   return out;
 }
 function renderNotes(hasSched){
@@ -1384,6 +1574,25 @@ function updateOvWarnings(){
   box.style.display='block';
   box.innerHTML='<strong>This would break a scheduling rule:</strong><ul>'+issues.map(i=>`<li>${escH(i)}</li>`).join('')+'</ul>You can still save it.';
 }
+function candidateIssues(ds,key,candId,baseline){
+  const eff=getEffective(ds),plan={};plan[ds]={...(S.overrides[ds]||{}),[key]:candId};
+  if(key!=='tech')blockTargets(ds,eff).forEach(({ds:o,keys})=>{if(keys.includes(key))plan[o]={...(S.overrides[o]||{}),[key]:candId};});
+  return issuesForPlan(plan).filter(i=>!baseline.includes(i));
+}
+function monthLoad(id,y,m){let c=0;const sc=S.schedules[mkKey(y,m)]||{};Object.keys(sc).forEach(d=>{const e=getEffective(d);if(e&&[e.tech,e.primary,e.backup,e.trainee].includes(id))c++;});return c;}
+function rankCandidates(ds,key,pool){
+  const[y,m]=_dsParts(ds),cur=getEffective(ds)[key];
+  const baseline=issuesForPlan({[ds]:{...(S.overrides[ds]||{})}}).filter(i=>!cur||!i.includes(nName(cur)));
+  return pool.map(t=>({t,issues:candidateIssues(ds,key,t.id,baseline),load:monthLoad(t.id,y,m)}))
+    .sort((a,b)=>(a.issues.length>0)-(b.issues.length>0)||a.load-b.load||a.t.name.localeCompare(b.t.name));
+}
+function suggestFor(ds,key,pool){const cur=getEffective(ds)[key];const r=rankCandidates(ds,key,pool).filter(x=>!x.issues.length&&x.t.id!==cur);return r.length?r[0].t.id:null;}
+function shortIssue(i){
+  if(/requested that day off/.test(i))return'requested day off';if(/birthday/.test(i))return'birthday';
+  if(/both Primary and Backup/.test(i))return'already on this crew';if(/can jet/.test(i))return'crew would have no jetter';
+  if(/back-to-back/.test(i))return'back-to-back with a weekend';if(/different crews/.test(i))return'splits the weekend';
+  if(/trainee differs/.test(i))return'splits the trainee block';if(/last year/.test(i))return'worked this holiday last year';return'breaks a rule';
+}
 function openOverrideModal(ds,eff,hol){
   overrideDateStr=ds;
   const[y,m,d]=ds.split('-').map(Number);
@@ -1398,10 +1607,15 @@ function openOverrideModal(ds,eff,hol){
     const div=document.createElement('div');div.className='form-group';
     const l=document.createElement('div');l.className='form-label';l.textContent=`${lbl} — currently: ${tName(curId)}`;
     const sel=document.createElement('select');sel.id='ov_'+key;
-    sel.innerHTML=`<option value="">— No change —</option>`+pool.map(t=>`<option value="${t.id}"${existing[key]===t.id?' selected':''}>${t.name}${t.jets==='Jets'?' (Jets)':''}</option>`).join('');
+    const ranked=rankCandidates(ds,key,pool),ok=ranked.filter(r=>!r.issues.length),bad=ranked.filter(r=>r.issues.length);
+    const opt=(r,txt)=>`<option value="${r.t.id}"${existing[key]===r.t.id?' selected':''}>${escH(txt)}</option>`;
+    const cur=getEffective(ds)[key];
+    sel.innerHTML=`<option value="">No change</option>`+
+      (ok.length?`<optgroup label="Recommended (fewest on-call days this month first)">`+ok.map(r=>opt(r,`${r.t.name}${r.t.jets==='Jets'?' (Jets)':''} - ${r.load} on-call day${r.load===1?'':'s'} this month${r.t.id===cur?' (scheduled now)':''}`)).join('')+`</optgroup>`:'')+
+      (bad.length?`<optgroup label="Would break a rule">`+bad.map(r=>opt(r,`${r.t.name}${r.t.jets==='Jets'?' (Jets)':''} - ${shortIssue(r.issues[0])}${r.t.id===cur?' (scheduled now)':''}`)).join('')+`</optgroup>`:'');
     div.appendChild(l);div.appendChild(sel);slotsEl.appendChild(div);
   }
-  const techs=S.technicians.filter(t=>t.role==='Technician'),trainees=S.technicians.filter(t=>t.role==='Trainee');
+  const techs=S.technicians.filter(t=>t.role==='Technician'&&isActive(t)),trainees=S.technicians.filter(t=>t.role==='Trainee'&&isActive(t));
   if(eff.type==='weekday'){mkSlot('Weekday on-call','tech',eff.tech,techs);if(eff.trainee!==undefined&&dow(..._dsParts(ds))===5)mkSlot('Trainee (Friday through Sunday block)','trainee',eff.trainee,trainees);}
   else{mkSlot('Primary','primary',eff.primary,techs);mkSlot('Backup','backup',eff.backup,techs);mkSlot('Trainee','trainee',eff.trainee,trainees);}
   slotsEl.querySelectorAll('select').forEach(s=>s.addEventListener('change',updateOvWarnings));
@@ -1415,8 +1629,12 @@ function saveOverrides(){
   const ds=overrideDateStr;if(!ds)return;
   const plan=plannedOverrides(),issues=issuesForPlan(plan);
   if(issues.length&&!confirm('This change breaks a scheduling rule:\n\n- '+issues.join('\n- ')+'\n\nSave anyway?'))return;
-  Object.keys(plan).forEach(d=>{const ov=plan[d];
-    if(Object.keys(ov).filter(k=>k!=='reason').length)S.overrides[d]=ov;else delete S.overrides[d];});
+  const labels={tech:'Weekday tech',primary:'Primary',backup:'Backup',trainee:'Trainee'};
+  Object.keys(plan).sort().forEach(d=>{const before=getEffective(d)||{};const ov=plan[d];
+    if(Object.keys(ov).filter(k=>k!=='reason').length)S.overrides[d]=ov;else delete S.overrides[d];
+    const after=getEffective(d)||{};
+    const ch=Object.keys(labels).filter(k=>before[k]!==after[k]).map(k=>`${labels[k]} ${nName(before[k])} to ${nName(after[k])}`);
+    if(ch.length)logChange(`Override ${fmtDs(d)}: ${ch.join('; ')}${ov.reason?' (reason: '+ov.reason+')':''}${issues.length?' [saved despite rule warning]':''}`);});
   save();closeModal('overrideModal');renderCalendar();showAlert('schedAlert','Override saved.','success');
 }
 function openMgrOverrideModal(mondayKey,label){
@@ -1425,7 +1643,7 @@ function openMgrOverrideModal(mondayKey,label){
   document.getElementById('mgrOverrideInfo').textContent="Replacing the manager for this week does not affect any other week's rotation.";
   const existing=S.mgrOverrides[mondayKey]||{};
   document.getElementById('mgrOverrideReason').value=existing.reason||'';
-  const managers=S.technicians.filter(t=>t.role==='Manager');
+  const managers=S.technicians.filter(t=>t.role==='Manager'&&isActive(t));
   const effMgr=getEffectiveMgr(mondayKey);
   document.getElementById('mgrOverrideSel').innerHTML=managers.map(t=>`<option value="${t.id}"${(existing.manager||effMgr?.manager)===t.id?' selected':''}>${t.name}</option>`).join('');
   document.getElementById('mgrOverrideModal').style.display='flex';
@@ -1435,6 +1653,7 @@ function saveMgrOverride(){
   const mgr=document.getElementById('mgrOverrideSel').value,reason=document.getElementById('mgrOverrideReason').value.trim();
   const base=S.mgrSchedule[key];
   if(mgr&&mgr!==base)S.mgrOverrides[key]={manager:mgr,reason};else delete S.mgrOverrides[key];
+  logChange(`Manager for week of ${fmtDs(key)}: ${nName(mgr&&mgr!==base?mgr:base)}${reason?' (reason: '+reason+')':''}`);
   save();closeModal('mgrOverrideModal');renderCalendar();showAlert('schedAlert','Manager override saved.','success');
 }
 function renderQueuePreview(elId,queue,isMgr){
@@ -1442,8 +1661,8 @@ function renderQueuePreview(elId,queue,isMgr){
   el.innerHTML=queue.map((id,i)=>`<span class="${i===0?(isMgr?'mgr-next':'next'):''}">${tName(id)}</span>`).join(' → ');
 }
 function renderGeneratePanel(){
-  ensureMasterOrder();syncQueues();
-  const techs=S.technicians.filter(t=>t.role==='Technician'),trainees=S.technicians.filter(t=>t.role==='Trainee'),mgrs=S.technicians.filter(t=>t.role==='Manager');
+  ensureMasterOrder();syncQueues();try{renderHolidaySettings();renderBackupInfo();}catch(_){}
+  const techs=S.technicians.filter(t=>t.role==='Technician'&&isActive(t)),trainees=S.technicians.filter(t=>t.role==='Trainee'&&isActive(t)),mgrs=S.technicians.filter(t=>t.role==='Manager'&&isActive(t));
   const rs=S.rotationState,rotEl=document.getElementById('rotationStatus');
   if(techs.length||mgrs.length){
     rotEl.innerHTML=`
@@ -1477,11 +1696,13 @@ function deleteMonth(mk){
   const snap=S.snaps&&S.snaps[mk];
   if(mk===latestMonth()&&snap){
     if(!confirm(`Delete schedule for ${mk}? Earlier months will not change.`))return;
+    backupNow('before-deleting-'+mk,true);logChange(`Deleted the ${monthLabel(mk)} schedule`);
     restoreSnap(snap);delete S.snaps[mk];delete S.schedules[mk];
     Object.keys(S.overrides).forEach(ds=>{if(ds.startsWith(mk))delete S.overrides[ds];});
     save();renderGeneratePanel();renderCalendar();return;
   }
   if(!confirm(`Delete schedule for ${mk}?\n\n`+REBUILD_WARNING))return;
+  backupNow('before-deleting-'+mk,true);logChange(`Deleted the ${monthLabel(mk)} schedule (all months rebuilt)`);
   delete S.schedules[mk];
   Object.keys(S.overrides).forEach(ds=>{if(ds.startsWith(mk))delete S.overrides[ds];});
   const[y,m]=mk.split('-').map(Number),days=daysInMonth(y,m),mondaysInMonth=new Set();
@@ -1499,6 +1720,20 @@ function takeSnap(){return JSON.parse(JSON.stringify({rotationState:S.rotationSt
 function restoreSnap(sn){const c=JSON.parse(JSON.stringify(sn));S.rotationState=c.rotationState;S.holidayHistory=c.holidayHistory;S.mgrSchedule=c.mgrSchedule;S.carry=c.carry;syncQueues();}
 function latestMonth(){const k=Object.keys(S.schedules).sort();return k[k.length-1]||null;}
 const REBUILD_WARNING='WARNING: This rebuilds EVERY generated month from the start of the rotation. Who is on call can change in months already shared with the techs. Manual overrides are kept.\n\nFor a single change, cancel and use an override on the calendar instead.\n\nContinue?';
+// ── Change history ──
+function whoAmI(){try{const a=msalInstance.getActiveAccount()||msalInstance.getAllAccounts()[0];return a?(a.name||a.username):'Unknown';}catch(_){return'Unknown';}}
+function logChange(what){if(!S.changeLog)S.changeLog=[];S.changeLog.push({t:new Date().toISOString(),who:whoAmI(),what});if(S.changeLog.length>3000)S.changeLog.splice(0,S.changeLog.length-3000);}
+function fmtDs(ds){const[y,m,d]=_dsParts(ds);return new Date(y,m-1,d).toLocaleDateString('default',{weekday:'short',month:'short',day:'numeric',year:'numeric'});}
+function monthLabel(mk){const[y,m]=mk.split('-').map(Number);return new Date(y,m-1,1).toLocaleString('default',{month:'long',year:'numeric'});}
+function renderChangeLog(){
+  const wrap=document.getElementById('changeLogTable');if(!wrap)return;
+  const q=(document.getElementById('changeLogSearch').value||'').toLowerCase();
+  const rows=(S.changeLog||[]).slice().reverse().filter(e=>!q||(e.what+' '+e.who).toLowerCase().includes(q));
+  if(!rows.length){wrap.innerHTML='<div class="empty-state">'+((S.changeLog||[]).length?'No matching changes.':'No changes recorded yet. Changes made from now on will appear here.')+'</div>';return;}
+  wrap.innerHTML='<table class="holiday-table"><thead><tr><th>When</th><th>Who</th><th>Change</th></tr></thead><tbody>'+
+    rows.slice(0,500).map(e=>`<tr><td style="white-space:nowrap;">${new Date(e.t).toLocaleString('default',{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})}</td><td style="white-space:nowrap;">${escH(e.who)}</td><td>${escH(e.what)}</td></tr>`).join('')+
+    '</tbody></table>'+(rows.length>500?'<div style="font-size:11px;color:#5f5e5a;margin-top:6px;">Showing the 500 most recent. Use the search box to find older changes.</div>':'');
+}
 function replayRotation(){
   S.rotationState={wdQueue:[],weQueue:[],trQueue:[],mgQueue:[],wdCycleCount:0,wdMakeupPending:[]};S.holidayHistory={};S.mgrSchedule={};S.carry={};
   S.snaps={};syncQueues();Object.keys(S.schedules).sort().forEach(mk=>{const[y,m]=mk.split('-').map(Number);S.snaps[mk]=takeSnap();generateMonth(y,m);});
@@ -1529,7 +1764,9 @@ function generateNextMonth(){
       S.snaps[mkey]=takeSnap();
       ok=generateMonth(y,m);if(!ok){delete S.snaps[mkey];return;}
     }
+    logChange(`${exists?'Regenerated':'Generated'} the ${monthLabel(mkey)} schedule`);
     save();renderGeneratePanel();curY=y;curM=m;showPanel('schedule');
+    backupNow('after-generating-'+mkey,true);
     showAlert('schedAlert',`Schedule generated for ${new Date(y,m-1,1).toLocaleString('default',{month:'long',year:'numeric'})}.`,'success');
   }catch(err){
     console.error('generateMonth error:',err);
@@ -1544,9 +1781,9 @@ function suggestNextMonth(){
 }
 
 function populateQueueDropdowns(){
-  const techs=S.technicians.filter(t=>t.role==='Technician');
-  const trainees=S.technicians.filter(t=>t.role==='Trainee');
-  const managers=S.technicians.filter(t=>t.role==='Manager');
+  const techs=S.technicians.filter(t=>t.role==='Technician'&&isActive(t));
+  const trainees=S.technicians.filter(t=>t.role==='Trainee'&&isActive(t));
+  const managers=S.technicians.filter(t=>t.role==='Manager'&&isActive(t));
   const rs=S.rotationState;
 
   function fillSel(elId,pool,queue){
@@ -1586,7 +1823,7 @@ Proceed anyway?`))return;
   // Splice: move elements before targetId to the end
   const rotated=[...queue.slice(idx),...queue.slice(0,idx)];
   S.rotationState[queueMap[queueKey]]=rotated;
-
+  logChange(`Set ${({wd:'Weekday',we:'Weekend',tr:'Trainee',mg:'Manager'})[queueKey]} queue: ${tName(targetId)} is next up`);
   save();
   renderGeneratePanel();
   const queueNames={wd:'Weekday',we:'Weekend',tr:'Trainee',mg:'Manager'};
@@ -1642,10 +1879,10 @@ function renderTrackingTable(){
 function renderHolidayHistory(){
   const wrap=document.getElementById('holidayHistoryTable');
   if(!S.technicians.some(t=>S.holidayHistory[t.id])){wrap.innerHTML='<div class="empty-state">No holiday data yet.</div>';return;}
-  let html=`<div style="overflow-x:auto;"><table class="holiday-table"><thead><tr><th>Technician</th>${HOLIDAYS.map(h=>`<th>${h.name}</th>`).join('')}<th>Total</th></tr></thead><tbody>`;
+  let html=`<div style="overflow-x:auto;"><table class="holiday-table"><thead><tr><th>Technician</th>${HOLS().map(h=>`<th>${h.name}</th>`).join('')}<th>Total</th></tr></thead><tbody>`;
   S.technicians.filter(t=>t.role!=='Manager').forEach(t=>{
-    const hist=S.holidayHistory[t.id]||{},total=HOLIDAYS.reduce((s,h)=>s+(hist[h.key]||[]).length,0);
-    html+=`<tr><td style="font-weight:500;white-space:nowrap;">${t.name}</td>${HOLIDAYS.map(h=>`<td>${(hist[h.key]||[]).join(', ')||'—'}</td>`).join('')}<td style="font-weight:500;">${total}</td></tr>`;
+    const hist=S.holidayHistory[t.id]||{},total=HOLS().reduce((s,h)=>s+(hist[h.key]||[]).length,0);
+    html+=`<tr><td style="font-weight:500;white-space:nowrap;">${t.name}</td>${HOLS().map(h=>`<td>${(hist[h.key]||[]).join(', ')||'—'}</td>`).join('')}<td style="font-weight:500;">${total}</td></tr>`;
   });
   wrap.innerHTML=html+`</tbody></table></div>`;
 }
@@ -1666,8 +1903,9 @@ function renderTechTable(){
     const dnBtn=`<button class="btn sm" onclick="moveTech('${tid}',1)" ${isLast?'disabled style="opacity:.3"':''} title="Move down">&#8595;</button>`;
     const jetsCell=t.role==='Technician'?`<span class="badge ${t.jets==='Jets'?'badge-green':'badge-gray'}">${t.jets}</span>`:'—';
     const roleClass=t.role==='Trainee'?'badge-purple':t.role==='Manager'?'badge-coral':'badge-blue';
-    html+=`<tr>`
-      +`<td style="font-weight:500;">${t.name}</td>`
+    const inact=!isActive(t);
+    html+=`<tr${inact?' style="opacity:.55;"':''}>`
+      +`<td style="font-weight:500;">${t.name}${inact?' <span class="badge badge-gray">Inactive</span>':''}</td>`
       +`<td><span class="badge ${roleClass}">${t.role}</span></td>`
       +`<td>${jetsCell}</td>`
       +`<td>${t.birthday||'—'}</td>`
@@ -1675,11 +1913,12 @@ function renderTechTable(){
       +`<td style="text-align:right;white-space:nowrap;">`
         +upBtn+' '+dnBtn
         +` <button class="btn sm" onclick="editTech('${tid}')">Edit</button>`
-        +` <button class="btn sm danger" onclick="removeTech('${tid}')">Remove</button>`
+        +(inact?` <button class="btn sm" onclick="setActive('${tid}',true)">Reactivate</button> <button class="btn sm danger" onclick="removeTech('${tid}')">Delete</button>`
+               :` <button class="btn sm" onclick="setActive('${tid}',false)">Deactivate</button>`)
       +`</td></tr>`;
   });
   html+=`</tbody></table>`;wrap.innerHTML=html;
-  const nonMgr=S.technicians.filter(t=>t.role!=='Manager');
+  const nonMgr=S.technicians.filter(t=>t.role!=='Manager'&&isActive(t));
   document.getElementById('daysOffCard').style.display=nonMgr.length?'block':'none';
   if(nonMgr.length){document.getElementById('daysOffTech').innerHTML=nonMgr.map(t=>`<option value="${t.id}">${t.name} (${t.role})</option>`).join('');renderDaysOffList();}
 }
@@ -1693,9 +1932,27 @@ function addDayOff(){
   const id=document.getElementById('daysOffTech').value,date=document.getElementById('daysOffDate').value;
   if(!date||!id)return;if(!S.daysOff[id])S.daysOff[id]=[];
   if(!S.daysOff[id].includes(date))S.daysOff[id].push(date);
+  logChange(`Added day off for ${nName(id)} on ${fmtDs(date)}`);
   document.getElementById('daysOffDate').value='';save();renderDaysOffList();
+  // Already on the schedule that day? Flag it now instead of waiting for a regenerate.
+  const e=getEffective(date),labels={tech:'the weekday on-call tech',primary:'weekend Primary',backup:'weekend Backup',trainee:'the trainee'};
+  if(e){
+    const slots=Object.keys(labels).filter(k=>e[k]===id);
+    if(slots.length){
+      const k=slots[0];
+      showAlertHTML('techAlert',`<strong>${escH(nName(id))} is already scheduled as ${labels[k]} on ${fmtDs(date)}.</strong> The schedule was generated before this day off was entered, so it won't change on its own. <button class="btn sm primary" style="margin-left:6px;" onclick="fixConflict('${date}','${k}')">Pick a replacement</button>`,'warn');
+    }
+  }
 }
-function removeDayOff(id,date){S.daysOff[id]=(S.daysOff[id]||[]).filter(d=>d!==date);save();renderDaysOffList();}
+function showAlertHTML(elId,html,type){const el=document.getElementById(elId);if(!el)return;el.className='alert alert-'+type;el.innerHTML=html;el.style.display='block';}
+function fixConflict(ds,key){
+  const[y,m]=_dsParts(ds);curY=y;curM=m;showPanel('schedule');renderCalendar();
+  const eff=getEffective(ds);if(!eff)return;
+  openOverrideModal(ds,eff,holsInMonth(y,m).find(h=>h.day===_dsParts(ds)[2])||null);
+  const sel=document.getElementById('ov_'+key),pool=S.technicians.filter(t=>isActive(t)&&t.role===(key==='trainee'?'Trainee':'Technician'));
+  const sug=suggestFor(ds,key,pool);if(sel&&sug){sel.value=sug;sel.dispatchEvent(new Event('change'));}
+}
+function removeDayOff(id,date){S.daysOff[id]=(S.daysOff[id]||[]).filter(d=>d!==date);logChange(`Removed day off for ${nName(id)} on ${fmtDs(date)}`);save();renderDaysOffList();}
 function showAddTechModal(){
   editingTechId=null;document.getElementById('addTechModalTitle').textContent='Add Person';
   ['techName','techBirthday'].forEach(i=>document.getElementById(i).value='');
@@ -1714,13 +1971,22 @@ function saveTechnician(){
   const jets=document.getElementById('techJets').value,bday=document.getElementById('techBirthday').value.trim();
   if(!name){alert('Please enter a name.');return;}
   if(role!=='Manager'&&bday&&!/^\d{2}-\d{2}$/.test(bday)){alert('Birthday must be MM-DD.');return;}
-  if(editingTechId){const t=getTech(editingTechId);if(t){t.name=name;t.role=role;t.jets=role==='Technician'?jets:null;t.birthday=role!=='Manager'?bday:null;}}
-  else S.technicians.push({id:uid(),name,role,jets:role==='Technician'?jets:null,birthday:role!=='Manager'?bday:null});
+  if(editingTechId){const t=getTech(editingTechId);if(t){logChange(`Edited ${t.name}: ${[t.name!==name?'name to '+name:'',t.role!==role?'role to '+role:'',role==='Technician'&&t.jets!==jets?'jetting to '+jets:'',role!=='Manager'&&(t.birthday||'')!==bday?'birthday to '+(bday||'none'):''].filter(Boolean).join(', ')||'no changes'}`);t.name=name;t.role=role;t.jets=role==='Technician'?jets:null;t.birthday=role!=='Manager'?bday:null;}}
+  else{logChange(`Added ${name} (${role})`);}
+  if(!editingTechId)S.technicians.push({id:uid(),name,role,jets:role==='Technician'?jets:null,birthday:role!=='Manager'?bday:null});
   save();closeModal('addTechModal');renderTechTable();showAlert('techAlert','Saved.','success');
 }
+function setActive(id,on){
+  const t=getTech(id);if(!t)return;
+  if(!on&&!confirm(`Deactivate ${t.name}?\n\nThey will be left out of future months, but their history, tracking and past schedules stay intact. Months already generated are not changed; use overrides if they are scheduled there. You can reactivate them later and they return to their old spot in the rotation.`))return;
+  t.active=on?undefined:false;if(on)delete t.active;
+  syncQueues();logChange(`${on?'Reactivated':'Deactivated'} ${t.name} (${t.role})`);save();renderTechTable();
+  showAlert('techAlert',`${t.name} ${on?'reactivated':'deactivated'}. Takes effect on the next generated month.`,'success');
+}
 function removeTech(id){
-  if(!confirm('Remove this person?'))return;
-  S.technicians=S.technicians.filter(t=>t.id!==id);delete S.daysOff[id];save();renderTechTable();
+  const t=getTech(id);if(!t)return;
+  if(!confirm(`Permanently delete ${t.name}?\n\nPast schedules and tracking will show "a former team member" instead of their name. Deactivating keeps their history. Delete anyway?`))return;
+  S.technicians=S.technicians.filter(x=>x.id!==id);delete S.daysOff[id];syncQueues();logChange(`Deleted ${t.name} (${t.role}) from the roster`);save();renderTechTable();
 }
 
 function moveTech(id,dir){
@@ -1760,6 +2026,7 @@ function moveTech(id,dir){
     S.masterOrder.managers=S.technicians.filter(t=>t.role==='Manager').map(t=>t.id);
     swapIds(S.rotationState.mgQueue,id,S.technicians[idx].id);
   }
+  logChange(`Moved ${nName(id)} ${dir<0?'up':'down'} in the rotation order`);
   save();
   renderTechTable();
   showAlert('techAlert','Rotation order updated. Takes effect on the next generated month.','success');
@@ -1779,6 +2046,7 @@ function showTab(id){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   document.getElementById(id).classList.add('active');
   document.querySelector(`.tab[onclick="showTab('${id}')"]`).classList.add('active');
+  if(id==='tab-history')renderChangeLog();
 }
 function closeModal(id){document.getElementById(id).style.display='none';}
 function showAlert(elId,msg,type){
@@ -1793,13 +2061,14 @@ function exportData(){
 function importDataPrompt(){
   const inp=document.createElement('input');inp.type='file';inp.accept='.json';
   inp.onchange=async e=>{const f=e.target.files[0];if(!f)return;
-    try{S=JSON.parse(await f.text());await _doSave();ensureMasterOrder();syncQueues();renderCalendar();renderTechTable();showAlert('genAlert','Data imported.','success');}
+    try{const incoming=JSON.parse(await f.text());await backupNow('before-import',true);S=incoming;logChange(`Imported a backup file (${f.name})`);await _doSave();ensureMasterOrder();syncQueues();renderCalendar();renderTechTable();showAlert('genAlert','Data imported.','success');}
     catch{alert('Invalid JSON file.');}};inp.click();
 }
 function clearAllData(){
   if(!confirm('Erase all data?'))return;
+  backupNow('before-clear-all',true);
   S={technicians:[],schedules:{},overrides:{},rotationState:{wdQueue:[],weQueue:[],trQueue:[],mgQueue:[],wdCycleCount:0,wdMakeupPending:[]},masterOrder:{techs:[],trainees:[],managers:[]},holidayHistory:{},daysOff:{},mgrSchedule:{},mgrOverrides:{}};
-  save();renderCalendar();renderTechTable();
+  logChange('Cleared all data');save();renderCalendar();renderTechTable();
 }
 
 async function start(){
